@@ -1,0 +1,25 @@
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const { getDb } = require('../database');
+const { JWT_SECRET } = require('../middleware/auth');
+
+const router = express.Router();
+
+router.post('/login', (req, res) => {
+  try {
+    const { phone, password } = req.body;
+    if (!phone || !password) return res.status(400).json({ error: 'يرجى إدخال رقم الهاتف وكلمة المرور' });
+
+    const db = getDb();
+    const user = db.get('SELECT * FROM users WHERE phone = ?', [phone]);
+    if (!user || user.password !== password) return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
+
+    const token = jwt.sign({ id: user.id, role: user.role, name: user.name }, JWT_SECRET, { expiresIn: '30d' });
+    res.json({ token, user: { id: user.id, name: user.name, phone: user.phone, role: user.role, zone: user.zone } });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'خطأ داخلي في الخادم' });
+  }
+});
+
+module.exports = router;

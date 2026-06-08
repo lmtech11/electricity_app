@@ -1,0 +1,11 @@
+Error: no such column: month
+    at e.handleError (D:\electricity app\backend\node_modules\sql.js\dist\sql-wasm.js:90:192)
+    at e.tb (D:\electricity app\backend\node_modules\sql.js\dist\sql-wasm.js:88:454)
+    at Object.get (D:\electricity app\backend\src\database.js:30:24)
+    at D:\electricity app\backend\src\routes\discounts.js:20:24
+    at Layer.handle [as handle_request] (D:\electricity app\backend\node_modules\express\lib\router\layer.js:95:5)
+    at next (D:\electricity app\backend\node_modules\express\lib\router\route.js:149:13)
+    at auth (D:\electricity app\backend\src\middleware\auth.js:14:5)
+    at Layer.handle [as handle_request] (D:\electricity app\backend\node_modules\express\lib\router\layer.js:95:5)
+    at next (D:\electricity app\backend\node_modules\express\lib\router\route.js:149:13)
+    at Route.dispatch (D:\electricity app\backend\node_modules\express\lib\router\route.js:119:3)

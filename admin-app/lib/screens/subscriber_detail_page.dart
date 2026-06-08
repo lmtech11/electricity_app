@@ -1,0 +1,321 @@
+import 'package:flutter/material.dart';
+import '../config/api_config.dart';
+import '../services/api_service.dart';
+
+double _toDouble(dynamic v) => double.tryParse(v?.toString() ?? '') ?? 0.0;
+int _toInt(dynamic v) => int.tryParse(v?.toString() ?? '') ?? 0;
+
+class SubscriberDetailPage extends StatefulWidget {
+  final int subscriberId;
+  const SubscriberDetailPage({super.key, required this.subscriberId});
+
+  @override
+  State<SubscriberDetailPage> createState() => _SubscriberDetailPageState();
+}
+
+class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
+  Map<String, dynamic>? _data;
+  List<dynamic> _discounts = [];
+  bool _loading = true;
+  bool _showInvoices = false;
+  bool _showReadings = false;
+  bool _showDebts = false;
+  bool _showDiscounts = false;
+
+  @override
+  void initState() { super.initState(); _load(); }
+
+  Future<void> _load() async {
+    try {
+      final results = await Future.wait([
+        ApiService.getSubscriberDetail(widget.subscriberId),
+        ApiService.getSubscriberDiscounts(widget.subscriberId),
+      ]);
+      if (mounted) setState(() { _data = results[0] as Map<String, dynamic>; _discounts = results[1] as List<dynamic>; _loading = false; });
+    } catch (e) { if (mounted) setState(() => _loading = false); }
+  }
+
+  void _showDiscountDialog() {
+    final amtCtrl = TextEditingController();
+    final reasonCtrl = TextEditingController();
+    final now = DateTime.now();
+    final currentMonth = now.month;
+    final currentYear = now.year;
+
+    final currentInvoice = (_data!['invoices'] as List<dynamic>? ?? []).whereType<Map<String, dynamic>>().firstWhere(
+      (i) => _toInt(i['month']) == currentMonth && _toInt(i['year']) == currentYear,
+      orElse: () => <String, dynamic>{},
+    );
+    final hasInvoice = currentInvoice.isNotEmpty;
+    final invoiceTotal = _toDouble(currentInvoice['total']);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: Text('خصم - ${_data!['name'] ?? ''}'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: amtCtrl,
+              keyboardType: TextInputType.number,
+              decoration: InputDecoration(
+                labelText: 'مبلغ الخصم بالدولار',
+                prefixText: '\$ ',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: reasonCtrl,
+              decoration: const InputDecoration(
+                labelText: 'السبب (اختياري)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (!hasInvoice) ...[
+              const SizedBox(height: 8),
+              const Text('لا توجد فاتورة لهذا الشهر. سيتم تطبيق الخصم عند إنشاء الفاتورة.', style: TextStyle(color: Colors.orange, fontSize: 12)),
+            ],
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            ElevatedButton(onPressed: () async {
+              final amount = double.tryParse(amtCtrl.text);
+              if (amount == null || amount <= 0) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
+                return;
+              }
+              if (hasInvoice && amount > invoiceTotal) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الخصم أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
+                return;
+              }
+              try {
+                await ApiService.createDiscount({
+                  'subscriber_id': widget.subscriberId,
+                  'amount': amount,
+                  'reason': reasonCtrl.text,
+                });
+                if (!mounted) return;
+                Navigator.pop(ctx);
+                _load();
+              } catch (e) {
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+              }
+            }, child: const Text('تطبيق الخصم')),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => Directionality(textDirection: TextDirection.rtl, child: Scaffold(
+    appBar: AppBar(title: Text(_data?['name'] ?? 'تفاصيل المشترك')),
+    body: _loading ? const Center(child: CircularProgressIndicator()) : _data == null
+        ? const Center(child: Text('فشل تحميل البيانات'))
+        : RefreshIndicator(
+            onRefresh: _load,
+            child: SingleChildScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.all(16),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(_data!['name'] ?? '', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+                  const Divider(),
+                  _infoRow('العنوان', _data!['address'] ?? ''),
+                  _infoRow('المنطقة/الحي', _data!['neighborhood'] ?? ''),
+                  _infoRow('المنطقة', _data!['zone_name'] ?? _data!['zone'] ?? ''),
+                  _infoRow('الأمبير', _data!['ampere']?.toString() ?? ''),
+                  _infoRow('القراءة الابتدائية', _toDouble(_data!['initial_reading']).toStringAsFixed(1)),
+                  _infoRow('السعر الشهري', '\$${_toDouble(_data!['monthly_rate']).toStringAsFixed(2)}'),
+                  _infoRow('إجمالي الديون', '\$${_toDouble(_data!['total_debt'] ?? _data!['debtTotal']).toStringAsFixed(2)}', valueColor: _toDouble(_data!['total_debt'] ?? _data!['debtTotal']) > 0 ? Colors.red : null),
+                  const SizedBox(height: 12),
+                  SizedBox(width: double.infinity, child: ElevatedButton.icon(
+                    onPressed: _showDiscountDialog,
+                    icon: const Icon(Icons.discount),
+                    label: const Text('إضافة خصم'),
+                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white),
+                  )),
+                ]))),
+                const SizedBox(height: 16),
+                _buildExpandableSection(
+                  title: 'الفواتير',
+                  isExpanded: _showInvoices,
+                  onToggle: () => setState(() => _showInvoices = !_showInvoices),
+                  content: () => (_data!['invoices'] as List? ?? []).map((i) {
+                    final invMonth = _toInt(i['month']);
+                    final invYear = _toInt(i['year']);
+                    final invDiscounts = _discounts.where((d) => _toInt(d['month']) == invMonth && _toInt(d['year']) == invYear).toList();
+                    final totalDiscount = invDiscounts.fold(0.0, (sum, d) => sum + _toDouble(d['amount']));
+                    final originalTotal = _toDouble(i['total']) + totalDiscount;
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                            Text('فاتورة $invMonth/$invYear', style: const TextStyle(fontWeight: FontWeight.bold)),
+                            _chip(i['status']),
+                          ]),
+                          const Divider(),
+                          if (totalDiscount > 0) ...[
+                            _infoRow('المبلغ الأصلي', '\$${originalTotal.toStringAsFixed(2)}'),
+                            _infoRow('الخصم', '-\$${totalDiscount.toStringAsFixed(2)}', valueColor: Colors.green),
+                          ],
+                          _infoRow('المبلغ بعد الخصم', '\$${_toDouble(i['total']).toStringAsFixed(2)}', valueColor: const Color(0xFF0D47A1)),
+                          _infoRow('المدفوع', '\$${_toDouble(i['paid']).toStringAsFixed(2)}'),
+                          _infoRow('المتبقي', '\$${_toDouble(i['remaining']).toStringAsFixed(2)}', valueColor: _toDouble(i['remaining']) > 0 ? Colors.red : Colors.green),
+                        ]),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 12),
+                _buildExpandableSection(
+                  title: 'القراءات',
+                  isExpanded: _showReadings,
+                  onToggle: () => setState(() => _showReadings = !_showReadings),
+                  content: () => (_data!['readings'] as List? ?? []).map((r) {
+                    final photoUri = r['photo_uri'] as String?;
+                    final baseUrl = ApiConfig.baseUrl;
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                            Text('${r['month']}/${r['year']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                            Text('\$${_toDouble(r['amount_due']).toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
+                          ]),
+                          const Divider(height: 12),
+                          _infoRow('العداد القديم', _toDouble(r['old_reading']).toStringAsFixed(0)),
+                          _infoRow('العداد الجديد', _toDouble(r['new_reading']).toStringAsFixed(0)),
+                          _infoRow('الاستهلاك', '${_toDouble(r['consumption']).toStringAsFixed(0)} وحدة'),
+                          if (r['collector_name'] != null) _infoRow('الجابي', r['collector_name']),
+                          const SizedBox(height: 8),
+                          if (photoUri != null && photoUri.isNotEmpty)
+                            GestureDetector(
+                              onTap: () => _showPhotoFullScreen('$baseUrl$photoUri'),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Image.network(
+                                  '$baseUrl$photoUri',
+                                  height: 120,
+                                  width: double.infinity,
+                                  fit: BoxFit.cover,
+                                  loadingBuilder: (context, child, progress) {
+                                    if (progress == null) return child;
+                                    return Container(height: 120, color: Colors.grey[100], child: const Center(child: CircularProgressIndicator()));
+                                  },
+                                  errorBuilder: (context, error, stack) => Container(height: 120, color: Colors.grey[200], child: const Center(child: Icon(Icons.broken_image, size: 48, color: Colors.grey))),
+                                ),
+                              ),
+                            )
+                          else
+                            Container(height: 120, decoration: BoxDecoration(color: Colors.grey[100], borderRadius: BorderRadius.circular(8)), child: const Center(child: Text('لا توجد صورة', style: TextStyle(color: Colors.grey)))),
+                        ]),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 12),
+                _buildExpandableSection(
+                  title: 'الديون',
+                  isExpanded: _showDebts,
+                  onToggle: () => setState(() => _showDebts = !_showDebts),
+                  content: () => (_data!['debts'] as List? ?? []).map((d) => Card(child: ListTile(
+                    title: Text('\$${_toDouble(d['amount']).toStringAsFixed(2)}'),
+                    subtitle: Text('${d['original_month']}/${d['original_year']} | ${d['settled'] == 1 ? 'مسوّى' : 'غير مسوّى'}'),
+                    trailing: Icon(d['settled'] == 1 ? Icons.check_circle : Icons.pending, color: d['settled'] == 1 ? Colors.green : Colors.orange),
+                  ))).toList(),
+                ),
+                const SizedBox(height: 12),
+                if (_discounts.isNotEmpty)
+                  _buildExpandableSection(
+                    title: 'سجل الخصومات',
+                    isExpanded: _showDiscounts,
+                    onToggle: () => setState(() => _showDiscounts = !_showDiscounts),
+                    content: () => _discounts.map((d) => Card(child: ListTile(
+                      title: Text('\$${_toDouble(d['amount']).toStringAsFixed(2)}'),
+                      subtitle: Text.rich(TextSpan(children: [
+                        TextSpan(text: '${d['month']}/${d['year']}'),
+                        if (d['reason'] != null && (d['reason'] as String).isNotEmpty)
+                          TextSpan(text: ' | ${d['reason']}'),
+                        if (d['invoice_id'] == null)
+                          const TextSpan(text: ' | معلق', style: TextStyle(color: Colors.orange)),
+                      ])),
+                      trailing: Text(d['created_at']?.toString().substring(0, 10) ?? '', style: TextStyle(fontSize: 11, color: Colors.grey[400])),
+                    ))).toList(),
+                  ),
+              ]),
+            ),
+          ),
+  ));
+
+  Widget _buildExpandableSection({
+    required String title,
+    required bool isExpanded,
+    required VoidCallback onToggle,
+    required List<Widget> Function() content,
+  }) {
+    return Column(
+      children: [
+        InkWell(
+          onTap: onToggle,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Row(
+              children: [
+                Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                const Spacer(),
+                Icon(isExpanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down),
+              ],
+            ),
+          ),
+        ),
+        if (isExpanded) ...content(),
+      ],
+    );
+  }
+
+  Widget _infoRow(String l, String v, {Color? valueColor}) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 3),
+    child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text(l, style: const TextStyle(fontSize: 13)), Text(v, style: TextStyle(fontWeight: FontWeight.bold, color: valueColor, fontSize: 13))]),
+  );
+
+  Widget _chip(String? s) {
+    final c = s == 'paid' ? Colors.green : s == 'partial' ? Colors.orange : Colors.red;
+    final l = s == 'paid' ? 'مدفوعة' : s == 'partial' ? 'جزئية' : 'دين';
+    return Chip(label: Text(l, style: const TextStyle(color: Colors.white, fontSize: 10)), backgroundColor: c, padding: EdgeInsets.zero, materialTapTargetSize: MaterialTapTargetSize.shrinkWrap);
+  }
+
+  void _showPhotoFullScreen(String url) {
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.black,
+        insetPadding: const EdgeInsets.all(8),
+        child: Stack(
+          children: [
+            InteractiveViewer(
+              minScale: 0.5,
+              maxScale: 4,
+              child: Center(
+                child: Image.network(url, fit: BoxFit.contain, loadingBuilder: (context, child, progress) {
+                  if (progress == null) return child;
+                  return const Center(child: CircularProgressIndicator(color: Colors.white));
+                }, errorBuilder: (context, error, stack) => const Center(child: Icon(Icons.broken_image, size: 64, color: Colors.white))),
+              ),
+            ),
+            Positioned(
+              top: 8, right: 8,
+              child: IconButton(icon: const Icon(Icons.close, color: Colors.white), onPressed: () => Navigator.pop(ctx)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

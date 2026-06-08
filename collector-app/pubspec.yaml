@@ -1,0 +1,28 @@
+name: collector_app
+description: Lebanese electricity generator collector app
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.0
+  flutter_secure_storage: ^10.3.1
+  image_picker: ^1.1.2
+  google_mlkit_text_recognition: ^0.13.0
+  pdf: ^3.11.1
+  printing: ^5.13.4
+  intl: ^0.20.2
+  provider: ^6.1.2
+  cached_network_image: ^3.4.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
