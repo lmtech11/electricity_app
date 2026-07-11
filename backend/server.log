@@ -1,0 +1,9 @@
+Zones verified: [ { id: 1, name: 'الباروك' }, { id: 2, name: 'بيصور' } ]
+Server running on port 3000
+POST /api/auth/login
+GET /api/exchange-rate
+POST /api/auth/login
+PUT /api/exchange-rate
+GET /api/exchange-rate
+POST /api/auth/login
+PUT /api/exchange-rate

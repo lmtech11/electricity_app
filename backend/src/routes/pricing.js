@@ -37,7 +37,12 @@ router.put('/kwh/:zone', auth, adminOnly, (req, res) => {
 router.get('/:zone', auth, (req, res) => {
   try {
     const db = getDb();
-    res.json(db.all('SELECT * FROM pricing WHERE zone = ? ORDER BY CAST(REPLACE(ampere, \'A\', \'\') AS INTEGER) ASC', [req.params.zone]));
+    res.json(db.all(`SELECT * FROM pricing WHERE zone = ? ORDER BY
+      CASE
+        WHEN ampere LIKE '3×%' OR ampere LIKE '3x%' THEN 2
+        ELSE 1
+      END,
+      CAST(REPLACE(REPLACE(REPLACE(ampere, '3×', ''), '3x', ''), 'A', '') AS INTEGER) ASC`, [req.params.zone]));
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 

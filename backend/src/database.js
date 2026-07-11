@@ -52,9 +52,10 @@ const dbModule = {
     stmt.bind(params);
     stmt.step();
     stmt.free();
-    save();
     const row = sqlDb.exec("SELECT last_insert_rowid() as id");
-    return row[0]?.values[0][0];
+    const id = row[0]?.values[0][0];
+    save();
+    return id;
   }
 };
 
@@ -161,6 +162,15 @@ async function initDatabase() {
   try { dbModule.run("ALTER TABLE subscribers ADD COLUMN neighborhood TEXT DEFAULT ''"); } catch(e) {}
   try { dbModule.run("ALTER TABLE subscribers ADD COLUMN initial_reading REAL DEFAULT 0"); } catch(e) {}
   try { dbModule.run("ALTER TABLE readings ADD COLUMN photo_uri TEXT"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE invoices ADD COLUMN invoice_number INTEGER"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE subscribers ADD COLUMN meter_number TEXT DEFAULT ''"); } catch(e) {}
+  // Flag existing subscribers without meter_number for admin
+  try { dbModule.run("UPDATE subscribers SET meter_number = '' WHERE meter_number IS NULL"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE invoices ADD COLUMN printed INTEGER DEFAULT 0"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE invoices ADD COLUMN printed_at TEXT"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE invoices ADD COLUMN original_amount REAL"); } catch(e) {}
+  // Set original_amount = total for existing rows where it's NULL
+  try { dbModule.run("UPDATE invoices SET original_amount = total WHERE original_amount IS NULL"); } catch(e) {}
   try { dbModule.run(`
     CREATE TABLE IF NOT EXISTS discounts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -220,16 +230,96 @@ async function initDatabase() {
   try { dbModule.run('INSERT OR IGNORE INTO expense_settings (zone, fuel_price_per_liter) VALUES (\'الباروك\', 0)'); } catch(e) {}
   try { dbModule.run('INSERT OR IGNORE INTO expense_settings (zone, fuel_price_per_liter) VALUES (\'بيصور\', 0)'); } catch(e) {}
 
-  const defaultPricing = [
-    { ampere: '1A', monthly_rate: 5.00 },
-    { ampere: '2A', monthly_rate: 8.00 },
-    { ampere: '3A', monthly_rate: 12.00 },
-    { ampere: '5A', monthly_rate: 20.00 },
-    { ampere: '10A', monthly_rate: 35.00 },
-  ];
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS exchange_rate (
+      id INTEGER PRIMARY KEY,
+      rate REAL NOT NULL DEFAULT 89500,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
+  try { dbModule.run('INSERT OR IGNORE INTO exchange_rate (id, rate) VALUES (1, 89500)'); } catch(e) {}
+
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS generators (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      zone_id INTEGER REFERENCES zones(id),
+      name TEXT NOT NULL,
+      is_active INTEGER DEFAULT 1,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
+  try { dbModule.run('ALTER TABLE fuel_entries ADD COLUMN generator_id INTEGER REFERENCES generators(id)'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE oil_changes ADD COLUMN generator_id INTEGER REFERENCES generators(id)'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE oil_changes ADD COLUMN motor_number INTEGER DEFAULT 1'); } catch(e) {}
+
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS general_expense_categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      zone_id INTEGER REFERENCES zones(id),
+      name TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS general_expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category_id INTEGER REFERENCES general_expense_categories(id),
+      zone_id INTEGER REFERENCES zones(id),
+      amount REAL NOT NULL,
+      date TEXT,
+      notes TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
+
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS annual_subscribers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      zone_id INTEGER REFERENCES zones(id),
+      name TEXT NOT NULL,
+      phone TEXT,
+      address TEXT,
+      neighborhood TEXT,
+      ampere TEXT,
+      yearly_amount REAL NOT NULL,
+      is_active INTEGER DEFAULT 1,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS annual_subscriber_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subscriber_id INTEGER REFERENCES annual_subscribers(id),
+      amount_paid REAL,
+      payment_date TEXT,
+      year INTEGER,
+      notes TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
+
+  // Remove old ampere tiers that no longer exist
+  const oldAmperes = ['1A', '2A', '3A', '5A'];
   for (const zone of ['الباروك', 'بيصور']) {
-    for (const price of defaultPricing) {
-      dbModule.run('INSERT OR IGNORE INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, 0)', [zone, price.ampere, price.monthly_rate]);
+    for (const ampere of oldAmperes) {
+      dbModule.run('DELETE FROM pricing WHERE zone = ? AND ampere = ?', [zone, ampere]);
+    }
+  }
+
+  // Migrate subscribers with old/legacy ampere values to a valid default
+  try {
+    const legacySubs = dbModule.all('SELECT id, ampere FROM subscribers WHERE ampere IN (?, ?, ?, ?) OR CAST(ampere AS INTEGER) IN (1, 2, 3, 5)', ['1A', '2A', '3A', '5A']);
+    for (const s of legacySubs) {
+      dbModule.run('UPDATE subscribers SET ampere = ? WHERE id = ?', ['10A', s.id]);
+    }
+  } catch(e) {}
+
+  const defaultSinglePhase = ['6A','10A','16A','20A','25A','30A','35A','40A','50A'];
+  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×30A','3×40A','3×50A','3×60A','3×80A','3×100A'];
+  const defaultAmperes = [...defaultSinglePhase, ...defaultThreePhase];
+  for (const zone of ['الباروك', 'بيصور']) {
+    for (const ampere of defaultAmperes) {
+      dbModule.run('INSERT OR IGNORE INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, 0, 0)', [zone, ampere]);
     }
   }
 

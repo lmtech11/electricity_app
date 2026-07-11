@@ -26,15 +26,21 @@ router.post('/', auth, upload.single('photo'), (req, res) => {
     if (!subscriber_id || old_reading === undefined || new_reading === undefined || !month || !year) {
       return res.status(400).json({ error: 'جميع الحقول مطلوبة' });
     }
-    if (Number(new_reading) <= Number(old_reading)) {
-      return res.status(400).json({ error: 'القراءة الجديدة يجب أن تكون أكبر من القديمة' });
+    if (Number(new_reading) < Number(old_reading)) {
+      return res.status(400).json({ error: 'القراءة الجديدة لا يمكن أن تكون أقل من القديمة' });
     }
     const sub = db.get('SELECT * FROM subscribers WHERE id = ?', [subscriber_id]);
     if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
 
     const consumption = Number(new_reading) - Number(old_reading);
-    const ampereLabel = `${Number(sub.ampere).toFixed(0)}A`;
-    const pricing = db.get('SELECT * FROM pricing WHERE zone = ? AND ampere = ?', [sub.zone, ampereLabel]);
+    function ampToStr(v) {
+      if (typeof v === 'number') return Math.round(v) + 'A';
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      return '0A';
+    }
+    const ampereLabel = ampToStr(sub.ampere);
+    const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
+    const pricing = db.get('SELECT * FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereLabel]);
     let amount_due;
     if (pricing) {
       if (pricing.kwh_rate > 0 && pricing.monthly_rate > 0) {

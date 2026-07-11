@@ -1,0 +1,123 @@
+# Environment variables and secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.keystore
+*.jks
+*.p12
+*.pfx
+firebase-key.json
+google-services.json
+
+# OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# IDE
+.idea/
+*.iml
+*.iws
+.gradle/
+.metadata
+*.ipr
+
+# Build artifacts (Flutter)
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+*.apk
+*.ipa
+*.app
+*.exe
+*.dll
+.dart_tool/
+ios/Flutter/Flutter.framework/
+ios/Flutter/Flutter.podspec
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json
+yarn.lock
+dist/
+.npm
+.eslintcache
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+electricity.db
+
+# Uploads
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Logs
+logs/
+*.log
+**/*.log
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+.cache/
+
+# OS-specific
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Coverage reports
+coverage/
+.coverage
+
+# PM2
+ecosystem.config.js.bak
+pm2.json
+
+# VS Code workspace
+.vscode/settings.json
+.vscode/launch.json
+
+# Miscellaneous
+*.class
+.gradle
+gradlew.bat
+gradlew
+.gradle/
+local.properties
+*.jks
+key.properties
+
+# Flutter specific
+flutter_*.apk
+flutter_*.aab
+.dart_tool/
+pubspec.lock
+
+# Windows specific
+Thumbs.db
+.vs/
+*.sln.DotSettings
+
+# macOS specific
+.DS_Store
+.AppleDouble
+.LSOverride

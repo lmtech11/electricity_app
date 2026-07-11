@@ -15,6 +15,11 @@ const zoneRoutes = require('./routes/zones');
 const discountRoutes = require('./routes/discounts');
 const pricingRoutes = require('./routes/pricing');
 const expenseRoutes = require('./routes/expenses');
+const generatorRoutes = require('./routes/generators');
+const generalExpenseRoutes = require('./routes/general_expenses');
+const annualSubscriberRoutes = require('./routes/annual_subscribers');
+const annualReportRoutes = require('./routes/annual_report');
+const exchangeRateRoutes = require('./routes/exchange_rate');
 
 async function main() {
   const db = await initDatabase();
@@ -32,6 +37,22 @@ async function main() {
   }
   console.log('Zones verified:', db.all('SELECT * FROM zones'));
 
+  // Seed generators
+  const generatorSeeds = [
+    { zone_id: 1, name: 'المستوصف' },
+    { zone_id: 1, name: 'الساحة' },
+    { zone_id: 1, name: 'النبع' },
+    { zone_id: 2, name: 'شطرة' },
+    { zone_id: 2, name: 'الرادار' },
+    { zone_id: 2, name: 'الحيارة' },
+  ];
+  for (const g of generatorSeeds) {
+    const existing = db.get('SELECT id FROM generators WHERE zone_id = ? AND name = ?', [g.zone_id, g.name]);
+    if (!existing) {
+      db.insert('INSERT INTO generators (zone_id, name) VALUES (?, ?)', [g.zone_id, g.name]);
+    }
+  }
+
   // Migrate existing users and subscribers to fill missing zone_id
   try {
     const orphanUsers = db.all('SELECT id, zone FROM users WHERE zone IS NOT NULL AND (zone_id IS NULL OR zone_id = 0)');
@@ -46,20 +67,21 @@ async function main() {
     }
   } catch (e) { console.log('zone_id migration:', e.message); }
 
-  // Ensure default pricing exists for both zones
-  const defaultPricing = [
-    { ampere: '1A', monthly_rate: 5.00 },
-    { ampere: '2A', monthly_rate: 8.00 },
-    { ampere: '3A', monthly_rate: 12.00 },
-    { ampere: '5A', monthly_rate: 20.00 },
-    { ampere: '10A', monthly_rate: 35.00 },
-  ];
+  // Remove old ampere tiers that no longer exist
+  const oldAmperes = ['1A', '2A', '3A', '5A'];
   for (const zone of ['الباروك', 'بيصور']) {
-    for (const price of defaultPricing) {
-      const existing = db.get('SELECT id FROM pricing WHERE zone = ? AND ampere = ?', [zone, price.ampere]);
-      if (!existing) {
-        db.insert('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, 0)', [zone, price.ampere, price.monthly_rate]);
-      }
+    for (const ampere of oldAmperes) {
+      db.run('DELETE FROM pricing WHERE zone = ? AND ampere = ?', [zone, ampere]);
+    }
+  }
+
+  // Ensure default pricing exists for both zones
+  const defaultSinglePhase = ['6A','10A','16A','20A','25A','30A','35A','40A','50A'];
+  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×30A','3×40A','3×50A','3×60A','3×80A','3×100A'];
+  const defaultAmperes = [...defaultSinglePhase, ...defaultThreePhase];
+  for (const zone of ['الباروك', 'بيصور']) {
+    for (const ampere of defaultAmperes) {
+      db.run('INSERT OR IGNORE INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, 0, 0)', [zone, ampere]);
     }
   }
 
@@ -102,6 +124,11 @@ async function main() {
   app.use('/api/discounts', discountRoutes);
   app.use('/api/pricing', pricingRoutes);
   app.use('/api/expenses', expenseRoutes);
+  app.use('/api/generators', generatorRoutes);
+  app.use('/api/general-expenses', generalExpenseRoutes);
+  app.use('/api/annual-subscribers', annualSubscriberRoutes);
+  app.use('/api/annual-report', annualReportRoutes);
+  app.use('/api/exchange-rate', exchangeRateRoutes);
 
   // 404 handler - always return JSON
   app.use((req, res) => {

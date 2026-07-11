@@ -12,15 +12,20 @@ function toNum(v) {
 }
 
 function ampToStr(v) {
-  const n = typeof v === 'number' ? v : parseFloat(String(v).replace('A', '').trim());
-  return (isNaN(n) ? 0 : Math.round(n)) + 'A';
+  if (typeof v === 'number') {
+    return Math.round(v) + 'A';
+  }
+  if (typeof v === 'string' && v.trim()) {
+    return v.trim();
+  }
+  return '0A';
 }
 
 function castSubscriber(sub) {
   if (!sub) return sub;
   return {
     ...sub,
-    ampere: toNum(sub.ampere),
+    ampere: ampToStr(sub.ampere),
     monthly_rate: toNum(sub.monthly_rate),
     is_active: toNum(sub.is_active),
     initial_reading: toNum(sub.initial_reading),
@@ -122,7 +127,7 @@ router.get('/:id', auth, (req, res) => {
     const zoneName = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
 
     const readings = db.all('SELECT * FROM readings WHERE subscriber_id = ? ORDER BY id DESC', [sub.id]).map(castReading);
-    const invoices = db.all('SELECT i.*, r.month, r.year FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE i.subscriber_id = ? ORDER BY i.id DESC', [sub.id]).map(castInvoice);
+    const invoices = db.all(`SELECT i.*, r.month, r.year, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE i.subscriber_id = ? ORDER BY i.id DESC`, [sub.id]).map(castInvoice);
     const debts = db.all('SELECT d.* FROM debts d WHERE d.subscriber_id = ? ORDER BY d.id DESC', [sub.id]).map(castDebt);
     const debtTotal = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0', [sub.id]).total);
 
@@ -163,12 +168,23 @@ router.post('/', auth, (req, res) => {
       finalNeighborhood = baseName + '\\' + ((row?.total || 0) + 1);
     }
 
+    // Auto-generate meter_number from neighborhood letter + sequential count
+    const baseLetter = baseName; // e.g. "س"
+    let meterNumber = '';
+    if (baseLetter) {
+      const countRow = db.get(
+        'SELECT COUNT(*) as total FROM subscribers WHERE zone = ? AND meter_number LIKE ?',
+        [zone, baseLetter + '/%']
+      );
+      meterNumber = baseLetter + '/' + ((countRow?.total || 0) + 1);
+    }
+
     let zoneId = null;
     const z = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
     if (z) zoneId = z.id;
 
-    const id = db.insert('INSERT INTO subscribers (name, address, zone, zone_id, ampere, monthly_rate, neighborhood, initial_reading) VALUES (?, ?, ?, ?, ?, 0, ?, ?)', [name, address, zone, zoneId, ampere, finalNeighborhood, reading]);
-    res.json({ id, name, neighborhood: finalNeighborhood, message: 'تمت الإضافة - الحي: ' + finalNeighborhood });
+    const id = db.insert('INSERT INTO subscribers (name, address, zone, zone_id, ampere, monthly_rate, neighborhood, initial_reading, meter_number) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)', [name, address, zone, zoneId, ampere, finalNeighborhood, reading, meterNumber]);
+    res.json({ id, name, neighborhood: finalNeighborhood, meter_number: meterNumber, message: 'تمت الإضافة - الحي: ' + finalNeighborhood });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -176,13 +192,18 @@ router.put('/:id', auth, (req, res) => {
   try {
     const db = getDb();
     const { id } = req.params;
-    const { name, address, zone, ampere, monthly_rate, is_active, neighborhood, initial_reading } = req.body;
+    const { name, address, zone, ampere, monthly_rate, is_active, neighborhood, initial_reading, meter_number } = req.body;
     let zoneId = null;
     if (zone) {
       const z = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
       if (z) zoneId = z.id;
     }
-    db.run('UPDATE subscribers SET name=?, address=?, zone=?, zone_id=?, ampere=?, monthly_rate=?, is_active=?, neighborhood=?, initial_reading=? WHERE id=?', [name, address, zone, zoneId, ampere, monthly_rate, is_active ?? 1, neighborhood || '', toNum(initial_reading), id]);
+    if (meter_number) {
+      if (!/^[\u0600-\u06FF]+\/\d+$/.test(meter_number)) return res.status(400).json({ error: 'رقم العداد يجب أن يكون بصيغة حرف عربي/رقم (مثال: ج/3)' });
+      const dup = db.get('SELECT id FROM subscribers WHERE meter_number = ? AND zone = ? AND id != ?', [meter_number, zone, id]);
+      if (dup) return res.status(400).json({ error: 'رقم العداد موجود مسبقاً لهذه المنطقة' });
+    }
+    db.run('UPDATE subscribers SET name=?, address=?, zone=?, zone_id=?, ampere=?, monthly_rate=?, is_active=?, neighborhood=?, initial_reading=?, meter_number=? WHERE id=?', [name, address, zone, zoneId, ampere, monthly_rate, is_active ?? 1, neighborhood || '', toNum(initial_reading), meter_number || '', id]);
     res.json({ message: 'تم التحديث' });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });

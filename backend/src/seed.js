@@ -6,6 +6,9 @@ async function seed() {
 
   console.log('Seeding database...');
 
+  db.exec('DELETE FROM fuel_entries');
+  db.exec('DELETE FROM oil_changes');
+  db.exec('DELETE FROM generators');
   db.exec('DELETE FROM debts');
   db.exec('DELETE FROM invoices');
   db.exec('DELETE FROM readings');
@@ -24,21 +27,27 @@ async function seed() {
   const zoneBarouk = db.insert('INSERT INTO zones (name) VALUES (?)', ['الباروك']);
   const zoneBaissour = db.insert('INSERT INTO zones (name) VALUES (?)', ['بيصور']);
 
-  const pricingData = [
-    { zone: 'الباروك', ampere: '1A', rate: 5.00 },
-    { zone: 'الباروك', ampere: '2A', rate: 8.00 },
-    { zone: 'الباروك', ampere: '3A', rate: 12.00 },
-    { zone: 'الباروك', ampere: '5A', rate: 20.00 },
-    { zone: 'الباروك', ampere: '10A', rate: 35.00 },
-    { zone: 'بيصور', ampere: '1A', rate: 5.00 },
-    { zone: 'بيصور', ampere: '2A', rate: 8.00 },
-    { zone: 'بيصور', ampere: '3A', rate: 12.00 },
-    { zone: 'بيصور', ampere: '5A', rate: 20.00 },
-    { zone: 'بيصور', ampere: '10A', rate: 35.00 },
+  // Seed generators
+  const generatorSeeds = [
+    { zone_id: zoneBarouk, name: 'المستوصف' },
+    { zone_id: zoneBarouk, name: 'الساحة' },
+    { zone_id: zoneBarouk, name: 'النبع' },
+    { zone_id: zoneBaissour, name: 'شطرة' },
+    { zone_id: zoneBaissour, name: 'الرادار' },
+    { zone_id: zoneBaissour, name: 'الحيارة' },
   ];
-  pricingData.forEach(p => {
-    db.insert('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, 0)', [p.zone, p.ampere, p.rate]);
-  });
+  for (const g of generatorSeeds) {
+    db.insert('INSERT INTO generators (zone_id, name) VALUES (?, ?)', [g.zone_id, g.name]);
+  }
+
+  const defaultSinglePhase = ['6A','10A','16A','20A','25A','30A','35A','40A','50A'];
+  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×30A','3×40A','3×50A','3×60A','3×80A','3×100A'];
+  const defaultAmperes = [...defaultSinglePhase, ...defaultThreePhase];
+  for (const zone of ['الباروك', 'بيصور']) {
+    for (const ampere of defaultAmperes) {
+      db.insert('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, 0, 0)', [zone, ampere]);
+    }
+  }
 
   db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['أحمد المدير', '03000001', 'admin', 'admin123', null, null]);
   db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['خالد الجابي', '03000002', 'collector', 'col123', 'الباروك', zoneBarouk]);
