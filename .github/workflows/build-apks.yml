@@ -39,16 +39,23 @@ jobs:
           cd collector-app
           flutter build apk --release
 
-      - name: Upload Admin APK
-        uses: actions/upload-artifact@v3
-        with:
-          name: admin-app
-          path: admin-app/build/app/outputs/apk/release/app-release.apk
-          retention-days: 30
+      - name: Find and Upload Admin APK
+        if: always()
+        run: |
+          find admin-app/build -name "*.apk" -type f | head -1 | xargs -I {} cp {} ./admin-app-release.apk
+          ls -lh ./admin-app-release.apk || echo "Admin APK not found"
 
-      - name: Upload Collector APK
+      - name: Find and Upload Collector APK
+        if: always()
+        run: |
+          find collector-app/build -name "*.apk" -type f | head -1 | xargs -I {} cp {} ./collector-app-release.apk
+          ls -lh ./collector-app-release.apk || echo "Collector APK not found"
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v3
         with:
-          name: collector-app
-          path: collector-app/build/app/outputs/apk/release/app-release.apk
+          name: apks
+          path: |
+            ./admin-app-release.apk
+            ./collector-app-release.apk
           retention-days: 30
