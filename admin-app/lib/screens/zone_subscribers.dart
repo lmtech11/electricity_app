@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
+import 'package:file_picker/file_picker.dart';
 import '../services/api_service.dart';
 
 double _toDouble(dynamic v) => double.tryParse(v?.toString() ?? '') ?? 0.0;
@@ -22,14 +24,88 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
   String _searchQuery = '';
   final _searchController = TextEditingController();
   int _currentSubscriberTab = 0;
+  final FocusNode _listFocus = FocusNode();
+  int? _selectedId;
+  final Map<int, GlobalKey> _cardKeys = {};
 
   String get _arabicZone => widget.zoneName == 'barouk' ? 'الباروك' : widget.zoneName == 'baissour' ? 'بيصور' : widget.zoneName;
 
+  List<dynamic> get _currentList => _currentSubscriberTab == 0 ? _activeFiltered : _inactiveFiltered;
+
+  int get _selectedIndex {
+    final list = _currentList;
+    if (list.isEmpty) return -1;
+    final i = list.indexWhere((s) => s['id'] == _selectedId);
+    return i >= 0 ? i : 0;
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowUp) { _moveSelection(-1); return KeyEventResult.handled; }
+    if (key == LogicalKeyboardKey.arrowDown) { _moveSelection(1); return KeyEventResult.handled; }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) { _openSelected(); return KeyEventResult.handled; }
+    return KeyEventResult.ignored;
+  }
+
+  void _moveSelection(int delta) {
+    final list = _currentList;
+    if (list.isEmpty) return;
+    var idx = _selectedIndex + delta;
+    idx = idx.clamp(0, list.length - 1);
+    setState(() => _selectedId = list[idx]['id'] as int?);
+    _scrollToSelected();
+  }
+
+  void _openSelected() {
+    final list = _currentList;
+    final idx = _selectedIndex;
+    if (list.isEmpty || idx < 0 || idx >= list.length) return;
+    final s = list[idx];
+    if (_toInt(s['is_active']) == 1) {
+      context.push('/admin/${widget.zoneName}/subscribers/${s['id']}');
+    } else {
+      _showSubscriberForm(s);
+    }
+  }
+
+  void _scrollToSelected() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final list = _currentList;
+      final idx = _selectedIndex;
+      if (list.isEmpty || idx < 0 || idx >= list.length) return;
+      final key = _cardKeys[list[idx]['id'] as int];
+      final ctx = key?.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(ctx as BuildContext, alignment: 0.2, duration: const Duration(milliseconds: 200));
+      }
+    });
+  }
+
+  void _syncCardKeys(List<dynamic> list) {
+    final ids = list.map((s) => s['id'] as int).toSet();
+    _cardKeys.removeWhere((k, v) => !ids.contains(k));
+  }
+
+  // Extract letter + number from a meter code like ت/1, ت\1, or plain 5
+  (String, int) _parseMeterCode(dynamic s) {
+    final code = (s['meter_number'] as String? ?? '').trim();
+    final digits = code.replaceAll(RegExp(r'[^0-9]'), '');
+    final num = int.tryParse(digits) ?? 999999;
+    if (!code.contains(RegExp(r'[/\\]'))) return ('', num);
+    final letter = code.split(RegExp(r'[/\\]')).first.trim();
+    return (letter, num);
+  }
+
   List<dynamic> get _filtered {
-    return _subscribers.where((s) {
-      if (_selectedNeighborhood != null && !(s['neighborhood'] as String? ?? '').startsWith(_selectedNeighborhood!)) return false;
+    final result = _subscribers.where((s) {
+      if (_selectedNeighborhood != null) {
+        final letter = (s['neighborhood'] as String? ?? '').split(RegExp(r'[/\\]')).first.trim();
+        if (letter != _selectedNeighborhood!) return false;
+      }
       if (_selectedAmpere != null) {
-        final a = '${(s['ampere'] as num?)?.toInt() ?? 0}A';
+        final a = (s['ampere'] as String?) ?? '';
         if (a != _selectedAmpere) return false;
       }
       if (_searchQuery.isNotEmpty) {
@@ -38,6 +114,14 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
       }
       return true;
     }).toList();
+    result.sort((a, b) {
+      final (aLetter, aNum) = _parseMeterCode(a);
+      final (bLetter, bNum) = _parseMeterCode(b);
+      final letterCmp = aLetter.compareTo(bLetter);
+      if (letterCmp != 0) return letterCmp;
+      return aNum.compareTo(bNum);
+    });
+    return result;
   }
 
   List<dynamic> get _activeFiltered => _filtered.where((s) => _toInt(s['is_active']) == 1).toList();
@@ -48,7 +132,7 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
     for (final s in _subscribers) {
       final n = s['neighborhood'] as String?;
       if (n != null && n.isNotEmpty) {
-        final base = n.split('\\').first.trim();
+        final base = n.split(RegExp(r'[/\\]')).first.trim();
         if (base.isNotEmpty) set.add(base);
       }
     }
@@ -57,13 +141,18 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
     return list;
   }
 
-  static const _amperes = ['1A', '2A', '3A', '5A', '10A'];
+  static const _singlePhase = ['6A','10A','16A','20A','25A','32A','35A','40A','50A'];
+  static const _threePhase = ['3×10A','3×16A','3×20A','3×32A','3×40A','3×50A','3×60A','3×80A','3×100A'];
+
+  List<String> get _ampereOptions => [..._singlePhase, ..._threePhase];
+
+  String? safeAmpereValue(String? v) => v != null && _ampereOptions.contains(v) ? v : null;
 
   @override
   void initState() { super.initState(); _load(); }
 
   @override
-  void dispose() { _searchController.dispose(); super.dispose(); }
+  void dispose() { _searchController.dispose(); _listFocus.dispose(); super.dispose(); }
 
   @override
   void didChangeDependencies() { super.didChangeDependencies(); _load(); }
@@ -79,13 +168,131 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
     }
   }
 
+  Future<void> _showImportDialog() async {
+    String? selectedAmpere;
+    bool importing = false;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('استيراد من Excel'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('اختر ملف Excel وحدد الأمبير للمشتركين الجدد'),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  decoration: const InputDecoration(
+                    labelText: 'الأمبير',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: [
+                    ..._singlePhase.map((a) => DropdownMenuItem(value: a, child: Text(a))),
+                    ..._threePhase.map((a) => DropdownMenuItem(value: a, child: Text(a))),
+                  ],
+                  onChanged: (v) => setDialogState(() => selectedAmpere = v),
+                ),
+                const SizedBox(height: 16),
+                if (importing)
+                  const Column(children: [CircularProgressIndicator(), SizedBox(height: 8), Text('جاري الاستيراد...')]),
+                if (!importing)
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      icon: const Icon(Icons.file_upload),
+                      label: const Text('اختيار ملف Excel'),
+                      style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 12)),
+                      onPressed: selectedAmpere == null ? null : () async {
+                        final result = await FilePicker.platform.pickFiles(
+                          type: FileType.custom,
+                          allowedExtensions: ['xlsx', 'xls'],
+                        );
+                        if (result == null || result.files.single.path == null) return;
+                        setDialogState(() => importing = true);
+                        try {
+                          final resp = await ApiService.importSubscribersFromExcel(
+                            result.files.single.path!,
+                            selectedAmpere!,
+                            _arabicZone,
+                          );
+                          if (!ctx.mounted) return;
+                          Navigator.pop(ctx);
+                          _load();
+                          final msg = resp['message'] ?? 'تم الاستيراد';
+                          final errs = resp['errors'] as List? ?? [];
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: Text(errs.isNotEmpty ? '$msg\n${errs.join('\n')}' : msg),
+                            backgroundColor: errs.isEmpty ? Colors.green : Colors.orange,
+                          ));
+                        } catch (e) {
+                          setDialogState(() => importing = false);
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: Text('خطأ: $e'),
+                            backgroundColor: Colors.red,
+                          ));
+                        }
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _numberOfMeter(dynamic mn) {
+    final m = RegExp(r'^[\u0600-\u06FF]+\s*/\s*(\d+)\s*$').firstMatch((mn as String? ?? '').trim());
+    return m == null ? '' : m.group(1)!;
+  }
+
+  int _nextNumberForLetter(String letter) {
+    final l = letter.trim();
+    if (l.isEmpty) return 1;
+    var max = 0;
+    for (final s in _subscribers) {
+      final code = (s['meter_number'] as String? ?? '').trim();
+      final m = RegExp(r'^[\u0600-\u06FF]+\s*/\s*(\d+)\s*$').firstMatch(code);
+      if (m == null) continue;
+      if (code.split(RegExp(r'[/\\]')).first.trim() != l) continue;
+      final n = int.tryParse(m.group(1)!) ?? 0;
+      if (n > max) max = n;
+    }
+    return max + 1;
+  }
+
+  bool _isNumberTaken(String letter, int num, {int? excludeId}) {
+    final l = letter.trim();
+    for (final s in _subscribers) {
+      if (excludeId != null && s['id'] == excludeId) continue;
+      final code = (s['meter_number'] as String? ?? '').trim();
+      final m = RegExp(r'^[\u0600-\u06FF]+\s*/\s*(\d+)\s*$').firstMatch(code);
+      if (m == null) continue;
+      if (code.split(RegExp(r'[/\\]')).first.trim() == l && (int.tryParse(m.group(1)!) ?? -1) == num) return true;
+    }
+    return false;
+  }
+
   void _showSubscriberForm(Map<String, dynamic>? existing) {
     final nameCtl = TextEditingController(text: existing?['name'] ?? '');
     final addressCtl = TextEditingController(text: existing?['address'] ?? '');
-    final neighborhoodCtl = TextEditingController(text: existing != null ? (existing['neighborhood'] as String? ?? '').split('\\').first : '');
+    final neighborhoodCtl = TextEditingController(text: existing != null ? (existing['neighborhood'] as String? ?? '').split(RegExp(r'[/\\]')).first : '');
     final phoneCtl = TextEditingController();
     final initialReadingCtl = TextEditingController();
-    String? ampere = existing != null ? '${(existing['ampere'] as num?)?.toInt() ?? 0}A' : null;
+    String? ampere = existing != null ? ((existing['ampere'] as String?) ?? '${(existing['ampere'] as num?)?.toInt() ?? 0}A') : null;
+
+    final initialLetter = neighborhoodCtl.text.trim();
+    final numberCtl = TextEditingController(
+      text: existing != null
+          ? _numberOfMeter(existing['meter_number'])
+          : (initialLetter.isNotEmpty ? _nextNumberForLetter(initialLetter).toString() : ''),
+    );
+    bool numberEdited = false;
 
     showDialog(
       context: context,
@@ -97,9 +304,18 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
             TextField(controller: nameCtl, decoration: const InputDecoration(labelText: 'الاسم *', border: OutlineInputBorder())),
             const SizedBox(height: 12),
             DropdownButtonFormField<String?>(
-              initialValue: ampere,
-              decoration: const InputDecoration(labelText: 'الأمبير *', border: OutlineInputBorder()),
-              items: _amperes.map((a) => DropdownMenuItem<String?>(value: a, child: Text(a))).toList(),
+              initialValue: safeAmpereValue(ampere),
+              decoration: InputDecoration(
+                labelText: 'الأمبير *',
+                border: const OutlineInputBorder(),
+                hintText: ampere != null && safeAmpereValue(ampere) == null ? 'القيمة القديمة ($ampere) غير متاحة، اختر بديلاً' : null,
+                hintStyle: const TextStyle(color: Colors.orange, fontSize: 12),
+              ),
+              items: [
+                ..._singlePhase.map((a) => DropdownMenuItem<String?>(value: a, child: Text(a))),
+                const DropdownMenuItem<String?>(enabled: false, child: Text('--- ثلاثي ---', style: TextStyle(color: Colors.grey, fontWeight: FontWeight.bold))),
+                ..._threePhase.map((a) => DropdownMenuItem<String?>(value: a, child: Text(a))),
+              ],
               onChanged: (v) => ampere = v,
             ),
             const SizedBox(height: 12),
@@ -107,9 +323,20 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
             const SizedBox(height: 12),
             TextField(controller: neighborhoodCtl, decoration: const InputDecoration(
               labelText: 'الحي *',
-              hintText: 'مثال: س (سيتم إضافة الرقم تلقائياً)',
+              hintText: 'مثال: ب',
+              helperText: 'اكتب الحرف فقط، الرقم يُقترح تلقائياً ويمكنك تغييره',
               border: OutlineInputBorder(),
-            )),
+            ), onChanged: (v) {
+              if (existing == null && !numberEdited) {
+                numberCtl.text = _nextNumberForLetter(v).toString();
+              }
+            }),
+            const SizedBox(height: 12),
+            TextField(controller: numberCtl, decoration: const InputDecoration(
+              labelText: 'رقم العداد',
+              helperText: 'اتركه للترقيم التلقائي، أو اكتب رقماً شاغراً من التسلسل',
+              border: OutlineInputBorder(),
+            ), keyboardType: TextInputType.number, onChanged: (_) => numberEdited = true),
             const SizedBox(height: 12),
             TextField(controller: phoneCtl, decoration: const InputDecoration(labelText: 'رقم الهاتف', border: OutlineInputBorder()), keyboardType: TextInputType.phone),
             const SizedBox(height: 12),
@@ -126,12 +353,29 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('جميع الحقول المطلوبة يجب أن تمتلئ'), backgroundColor: Colors.red));
                 return;
               }
+              final letter = neighborhoodCtl.text.trim();
+              int? number;
+              final numberText = numberCtl.text.trim();
+              if (numberText.isNotEmpty) {
+                number = int.tryParse(numberText);
+                if (number == null || number < 1) {
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('رقم العداد غير صالح (أرقام فقط)'), backgroundColor: Colors.red));
+                  return;
+                }
+                if (_isNumberTaken(letter, number, excludeId: existing?['id'])) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('هذا الرقم محجوز مسبقاً في الحي $letter'), backgroundColor: Colors.red));
+                  return;
+                }
+              }
               try {
-                final ampereNum = double.tryParse((ampere ?? '').replaceAll('A', '')) ?? 0;
                 final d = <String, dynamic>{
                   'name': nameCtl.text, 'address': addressCtl.text, 'zone': _arabicZone,
-                  'ampere': ampereNum, 'neighborhood': neighborhoodCtl.text,
+                  'ampere': ampere, 'neighborhood': neighborhoodCtl.text,
                 };
+                if (number != null && letter.isNotEmpty) {
+                  d['neighborhood'] = '$letter/$number';
+                  d['meter_number'] = '$letter/$number';
+                }
                 if (existing != null) {
                   d['monthly_rate'] = _toDouble(existing['monthly_rate']);
                   d['is_active'] = _toInt(existing['is_active']);
@@ -154,6 +398,88 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
               }
             }, child: Text(existing != null ? 'تحديث' : 'إضافة')),
           ],
+        ),
+      ),
+    );
+  }
+
+  double _lastReadingOf(dynamic s) {
+    final lr = s['lastReading'];
+    if (lr is Map && lr['new_reading'] != null) return _toDouble(lr['new_reading']);
+    return _toDouble(s['initial_reading']);
+  }
+
+  void _showReadingDialog(dynamic s) {
+    final newCtl = TextEditingController();
+    final oldReading = _lastReadingOf(s);
+    bool saving = false;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('تسجيل قراءة العداد'),
+            content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('المشترك: ${s['name'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.bold)),
+              if ((s['meter_number'] as String? ?? '').isNotEmpty)
+                Text('عداد: ${s['meter_number']}'),
+              const SizedBox(height: 12),
+              Row(children: [
+                const Text('العداد القديم: ', style: TextStyle(fontSize: 14)),
+                Text(oldReading.toStringAsFixed(0), style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF0D47A1))),
+              ]),
+              const SizedBox(height: 16),
+              TextField(
+                controller: newCtl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'العداد الجديد *',
+                  hintText: 'أدخل قراءة العداد الجديدة',
+                  prefixIcon: Icon(Icons.bolt),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ]),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: saving ? null : () async {
+                  final newReading = double.tryParse(newCtl.text.trim());
+                  if (newReading == null) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال قراءة صحيحة'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  if (newReading < oldReading) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('القراءة الجديدة لا يمكن أن تكون أقل من القديمة'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  setDialogState(() => saving = true);
+                  try {
+                    final now = DateTime.now();
+                    await ApiService.addReading({
+                      'subscriber_id': s['id'],
+                      'old_reading': oldReading,
+                      'new_reading': newReading,
+                      'month': now.month,
+                      'year': now.year,
+                      'date': '${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}',
+                    });
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    _load();
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تسجيل القراءة بنجاح'), backgroundColor: Colors.green));
+                  } catch (e) {
+                    setDialogState(() => saving = false);
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                  }
+                },
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white),
+                child: saving ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white)) : const Text('حفظ'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -188,13 +514,13 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
                       dense: true,
                       title: Text('الكل', style: TextStyle(fontWeight: _selectedNeighborhood == null ? FontWeight.bold : null)),
                       selected: _selectedNeighborhood == null,
-                      onTap: () { setState(() { _selectedNeighborhood = null; }); Navigator.pop(ctx); },
+                      onTap: () { setState(() { _selectedNeighborhood = null; }); Navigator.pop(ctx); _listFocus.requestFocus(); },
                     ),
                     ..._uniqueNeighborhoods.where((n) => n.toLowerCase().contains(search.toLowerCase())).map((n) => ListTile(
                       dense: true,
                       title: Text(n, style: TextStyle(fontWeight: _selectedNeighborhood == n ? FontWeight.bold : null)),
                       selected: _selectedNeighborhood == n,
-                      onTap: () { setState(() { _selectedNeighborhood = n; }); Navigator.pop(ctx); },
+                      onTap: () { setState(() { _selectedNeighborhood = n; }); Navigator.pop(ctx); _listFocus.requestFocus(); },
                     )),
                   ]),
                 ),
@@ -216,11 +542,23 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
           children: [
             SimpleDialogOption(
               child: Text('الكل', style: TextStyle(fontWeight: _selectedAmpere == null ? FontWeight.bold : null)),
-              onPressed: () { setState(() { _selectedAmpere = null; }); Navigator.pop(ctx); },
+              onPressed: () { setState(() { _selectedAmpere = null; }); Navigator.pop(ctx); _listFocus.requestFocus(); },
             ),
-            ..._amperes.map((a) => SimpleDialogOption(
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+              child: Text('--- أحادي ---', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.grey[500])),
+            ),
+            ..._singlePhase.map((a) => SimpleDialogOption(
               child: Text(a, style: TextStyle(fontWeight: _selectedAmpere == a ? FontWeight.bold : null)),
-              onPressed: () { setState(() { _selectedAmpere = a; }); Navigator.pop(ctx); },
+              onPressed: () { setState(() { _selectedAmpere = a; }); Navigator.pop(ctx); _listFocus.requestFocus(); },
+            )),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+              child: Text('--- ثلاثي ---', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.grey[500])),
+            ),
+            ..._threePhase.map((a) => SimpleDialogOption(
+              child: Text(a, style: TextStyle(fontWeight: _selectedAmpere == a ? FontWeight.bold : null)),
+              onPressed: () { setState(() { _selectedAmpere = a; }); Navigator.pop(ctx); _listFocus.requestFocus(); },
             )),
           ],
         ),
@@ -256,12 +594,21 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
                       padding: const EdgeInsets.all(12),
                       child: Column(children: [
                         if (_currentSubscriberTab == 0)
-                          SizedBox(width: double.infinity, child: ElevatedButton.icon(
-                            onPressed: () => _showSubscriberForm(null),
-                            icon: const Icon(Icons.add),
-                            label: const Text('إضافة مشترك'),
-                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white),
-                          )),
+                          Row(children: [
+                            Expanded(child: ElevatedButton.icon(
+                              onPressed: () => _showSubscriberForm(null),
+                              icon: const Icon(Icons.add),
+                              label: const Text('إضافة مشترك'),
+                              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(vertical: 10)),
+                            )),
+                            const SizedBox(width: 8),
+                            ElevatedButton.icon(
+                              onPressed: _showImportDialog,
+                              icon: const Icon(Icons.file_upload, size: 18),
+                              label: const Text('Excel'),
+                              style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12)),
+                            ),
+                          ]),
                         if (_currentSubscriberTab == 0) const SizedBox(height: 10),
                         Row(children: [
                           Expanded(child: _buildDropdown(
@@ -279,7 +626,7 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
                             hintText: 'ابحث بالاسم...',
                             prefixIcon: const Icon(Icons.search),
                             suffixIcon: _searchQuery.isNotEmpty
-                                ? IconButton(icon: const Icon(Icons.clear), onPressed: () { _searchController.clear(); setState(() => _searchQuery = ''); })
+                                ? IconButton(icon: const Icon(Icons.clear), onPressed: () { _searchController.clear(); setState(() => _searchQuery = ''); _listFocus.requestFocus(); })
                                 : null,
                             border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
                             isDense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -308,7 +655,7 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
       ),
       child: Row(children: [
         Expanded(child: GestureDetector(
-          onTap: () => setState(() => _currentSubscriberTab = 0),
+          onTap: () => setState(() { _currentSubscriberTab = 0; _selectedId = null; _listFocus.requestFocus(); }),
           child: Container(
             padding: const EdgeInsets.symmetric(vertical: 10),
             decoration: BoxDecoration(
@@ -323,7 +670,7 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
           ),
         )),
         Expanded(child: GestureDetector(
-          onTap: () => setState(() => _currentSubscriberTab = 1),
+          onTap: () => setState(() { _currentSubscriberTab = 1; _selectedId = null; _listFocus.requestFocus(); }),
           child: Container(
             padding: const EdgeInsets.symmetric(vertical: 10),
             decoration: BoxDecoration(
@@ -342,7 +689,7 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
   }
 
   Widget _buildTabContent() {
-    final list = _currentSubscriberTab == 0 ? _activeFiltered : _inactiveFiltered;
+    final list = _currentList;
     if (list.isEmpty) {
       return Center(
         child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -352,9 +699,21 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
         ]),
       );
     }
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-      children: list.map((s) => _buildSubscriberCard(s)).toList(),
+    _syncCardKeys(list);
+    return Focus(
+      focusNode: _listFocus,
+      autofocus: true,
+      onKeyEvent: _handleKeyEvent,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        children: list.indexed.map((e) {
+          final i = e.$1;
+          final s = e.$2;
+          final key = _cardKeys.putIfAbsent(s['id'] as int, () => GlobalKey())!;
+          final selected = s['id'] == _selectedId;
+          return KeyedSubtree(key: key, child: _buildSubscriberCard(s, selected: selected));
+        }).toList(),
+      ),
     );
   }
 
@@ -380,7 +739,12 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
     );
   }
 
-  Widget _buildSubscriberCard(dynamic s) {
+  Widget _counterMini(String label, String value) => Column(children: [
+    Text(label, style: const TextStyle(fontSize: 10, color: Colors.grey)),
+    Text(value, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
+  ]);
+
+  Widget _buildSubscriberCard(dynamic s, {required bool selected}) {
     final active = _toInt(s['is_active']) == 1;
     final hasPhoto = s['lastReading'] != null && (s['lastReading']['photo_uri'] as String? ?? '').isNotEmpty;
     return MouseRegion(
@@ -389,9 +753,18 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
         opacity: active ? 1.0 : 0.6,
         child: Card(
           margin: const EdgeInsets.only(bottom: 12),
+          elevation: selected ? 6 : 1,
+          color: selected ? const Color(0xFFE3F2FD) : null,
+          shape: selected
+              ? RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: const BorderSide(color: Color(0xFF0D47A1), width: 2))
+              : null,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             InkWell(
-              onTap: active ? () => context.push('/admin/${widget.zoneName}/subscribers/${s['id']}') : null,
+              onTap: () {
+                setState(() => _selectedId = s['id'] as int?);
+                if (active) context.push('/admin/${widget.zoneName}/subscribers/${s['id']}');
+                else _showSubscriberForm(s);
+              },
               borderRadius: BorderRadius.circular(8),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
@@ -404,17 +777,40 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
                     Icon(Icons.camera_alt, size: 16, color: hasPhoto ? Colors.green : Colors.grey[300]),
                   ]),
                   const SizedBox(height: 6),
-                  Text('${s['zone'] ?? ''} | ${(s['ampere'] as num?)?.toInt() ?? 0}A'),
+                  Text('${s['zone'] ?? ''} | ${s['ampere'] ?? ''}'),
                   if (s['neighborhood'] != null && (s['neighborhood'] as String).isNotEmpty)
                     Text('الحي: ${s['neighborhood']}'),
                   if ((s['debtTotal'] ?? 0) > 0)
                     Text('الديون: \$${((s['debtTotal'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(color: Colors.red)),
+                  if (s['lastReading'] is Map && (s['lastReading']['new_reading'] != null))
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        decoration: BoxDecoration(color: const Color(0xFF0D47A1).withOpacity(0.06), borderRadius: BorderRadius.circular(8)),
+                        child: Row(children: [
+                          Expanded(child: _counterMini('العداد السابق', _toDouble(s['lastReading']['old_reading']).toStringAsFixed(0))),
+                          Expanded(child: _counterMini('العداد الجديد', _toDouble(s['lastReading']['new_reading']).toStringAsFixed(0))),
+                          Expanded(child: _counterMini('الاستهلاك', '${_toDouble(s['lastReading']['consumption']).toStringAsFixed(0)} ك')),]),
+                      ),
+                    ),
+                  if (s['lastReading'] == null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text('لا توجد قراءة بعد', style: TextStyle(fontSize: 12, color: Colors.grey[500])),
+                    ),
                 ]),
               ),
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
               child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                IconButton(
+                  icon: const Icon(Icons.bolt, size: 20, color: Color(0xFFF9A825)),
+                  onPressed: () => _showReadingDialog(s),
+                  tooltip: 'تسجيل قراءة',
+                ),
                 if (active) IconButton(
                   icon: const Icon(Icons.edit, size: 20, color: Color(0xFF0D47A1)),
                   onPressed: () => _showSubscriberForm(s),

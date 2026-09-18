@@ -76,8 +76,8 @@ async function main() {
   }
 
   // Ensure default pricing exists for both zones
-  const defaultSinglePhase = ['6A','10A','16A','20A','25A','30A','35A','40A','50A'];
-  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×30A','3×40A','3×50A','3×60A','3×80A','3×100A'];
+  const defaultSinglePhase = ['6A','10A','16A','20A','25A','32A','35A','40A','50A'];
+  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×32A','3×40A','3×50A','3×60A','3×80A','3×100A'];
   const defaultAmperes = [...defaultSinglePhase, ...defaultThreePhase];
   for (const zone of ['الباروك', 'بيصور']) {
     for (const ampere of defaultAmperes) {
@@ -88,8 +88,8 @@ async function main() {
   // Ensure admin user exists
   const admin = db.get("SELECT id FROM users WHERE role = 'admin' LIMIT 1");
   if (!admin) {
-    db.insert("INSERT INTO users (name, phone, role, password) VALUES (?, ?, ?, ?)", ['مدير النظام', '03000001', 'admin', 'admin123']);
-    console.log('Admin user created: phone=03000001, password=admin123');
+    db.insert("INSERT INTO users (name, phone, role, password) VALUES (?, ?, ?, ?)", ['مدير النظام', '03900705', 'admin', 'Faysal@2026']);
+    console.log('Admin user created: phone=03900705, password=Faysal@2026');
   }
 
   const app = express();
@@ -111,6 +111,11 @@ async function main() {
   });
 
   app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
+
+  app.get('/', (req, res) => {
+    res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+  });
+  app.use('/downloads', express.static(path.join(__dirname, '..', 'downloads')));
 
   app.use('/api/auth', authRoutes);
   app.use('/api', userRoutes);

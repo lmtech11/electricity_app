@@ -57,7 +57,14 @@ router.get('/:zone/:year', auth, (req, res) => {
         [zoneId, mStr, year.toString()]
       );
 
-      const income = invoiceIncome.total + annualIncome.total;
+      const debtIncome = db.get(
+        `SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements ds
+         JOIN subscribers s ON ds.subscriber_id = s.id
+         WHERE s.zone_id = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?`,
+        [zoneId, mStr, year.toString()]
+      );
+
+      const income = invoiceIncome.total + annualIncome.total + debtIncome.total;
       const expenses = fuelExpense.total + oilExpense.total + generalExpense.total;
       totalIncome += income;
       totalExpenses += expenses;
@@ -66,6 +73,7 @@ router.get('/:zone/:year', auth, (req, res) => {
         month: m,
         invoice_income: invoiceIncome.total,
         annual_sub_income: annualIncome.total,
+        debt_settlement_income: debtIncome.total,
         total_income: income,
         fuel_expense: fuelExpense.total,
         oil_expense: oilExpense.total,

@@ -1,10 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import '../services/auth_service.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import '../config/api_config.dart';
-import 'package:http/http.dart' as http;
-import 'dart:convert';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -51,7 +47,7 @@ class _LoginScreenState extends State<LoginScreen> {
             children: [
               const Icon(Icons.electrical_services, size: 80, color: Color(0xFF0D47A1)),
               const SizedBox(height: 16),
-              const Text('مولدات النور', style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
+              const Text('ادارة المولدات', style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
               const SizedBox(height: 8),
               const Text('لوحة الإدارة', style: TextStyle(fontSize: 16, color: Colors.grey)),
               const SizedBox(height: 48),

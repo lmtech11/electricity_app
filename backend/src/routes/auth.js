@@ -14,8 +14,8 @@ router.post('/login', (req, res) => {
     const user = db.get('SELECT * FROM users WHERE phone = ?', [phone]);
     if (!user || user.password !== password) return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
 
-    const token = jwt.sign({ id: user.id, role: user.role, name: user.name }, JWT_SECRET, { expiresIn: '30d' });
-    res.json({ token, user: { id: user.id, name: user.name, phone: user.phone, role: user.role, zone: user.zone } });
+    const token = jwt.sign({ id: user.id, role: user.role, name: user.name, zone: user.zone, neighborhood: user.neighborhood || '' }, JWT_SECRET, { expiresIn: '30d' });
+    res.json({ token, user: { id: user.id, name: user.name, phone: user.phone, role: user.role, zone: user.zone, neighborhood: user.neighborhood || '' } });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ داخلي في الخادم' });

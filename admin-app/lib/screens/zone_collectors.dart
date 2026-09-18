@@ -41,45 +41,75 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
     } catch (e) { if (mounted) { setState(() { _loading = false; _error = e.toString(); _collectors = []; }); } }
   }
 
-  void _showCollectorForm(dynamic existing) {
+  void _showCollectorForm(dynamic existing) async {
     existing = existing is Map<String, dynamic> ? existing : (existing is Map ? Map<String, dynamic>.from(existing as Map) : null);
     final nameCtl = TextEditingController(text: existing?['name'] ?? '');
     final phoneCtl = TextEditingController(text: existing?['phone'] ?? '');
     final passCtl = TextEditingController();
 
+    List<String> hoods = [];
+    try { hoods = await ApiService.getNeighborhoods(_arabicZone); } catch (_) {}
+
+    final selectedHoods = <String>{
+      ...((existing?['neighborhood'] ?? '').toString().split(',').map((h) => h.trim()).where((h) => h.isNotEmpty)),
+    };
+
     showDialog(
       context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          title: Text(existing != null ? 'تعديل جابي' : 'إضافة جابي'),
-          content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(controller: nameCtl, decoration: const InputDecoration(labelText: 'الاسم *', border: OutlineInputBorder())),
-            const SizedBox(height: 12),
-            TextField(controller: phoneCtl, decoration: const InputDecoration(labelText: 'رقم الهاتف *', border: OutlineInputBorder()), keyboardType: TextInputType.phone),
-            const SizedBox(height: 12),
-            TextField(controller: passCtl, decoration: InputDecoration(labelText: existing != null ? 'كلمة المرور (اترك فارغاً)' : 'كلمة المرور *', border: const OutlineInputBorder()), obscureText: true),
-          ])),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            ElevatedButton(onPressed: () async {
-              if (nameCtl.text.isEmpty || phoneCtl.text.isEmpty || (existing == null && passCtl.text.isEmpty)) {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('جميع الحقول المطلوبة يجب أن تمتلئ'), backgroundColor: Colors.red));
-                return;
-              }
-              try {
-                final d = <String, dynamic>{'name': nameCtl.text, 'phone': phoneCtl.text, 'role': 'collector', 'zone': _arabicZone};
-                if (passCtl.text.isNotEmpty) d['password'] = passCtl.text;
-                if (existing != null) { await ApiService.updateUser(existing['id'], d); }
-                else { d['password'] = passCtl.text; await ApiService.createUser(d); }
-                if (!mounted) return;
-                Navigator.pop(ctx);
-                _load();
-              } catch (e) {
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
-              }
-            }, child: Text(existing != null ? 'تحديث' : 'إضافة')),
-          ],
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: Text(existing != null ? 'تعديل جابي' : 'إضافة جابي'),
+            content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(controller: nameCtl, decoration: const InputDecoration(labelText: 'الاسم *', border: OutlineInputBorder())),
+              const SizedBox(height: 12),
+              TextField(controller: phoneCtl, decoration: const InputDecoration(labelText: 'رقم الهاتف *', border: OutlineInputBorder()), keyboardType: TextInputType.phone),
+              const SizedBox(height: 12),
+              TextField(controller: passCtl, decoration: InputDecoration(labelText: existing != null ? 'كلمة المرور (اترك فارغاً)' : 'كلمة المرور *', border: const OutlineInputBorder()), obscureText: true),
+              const SizedBox(height: 12),
+              if (hoods.isEmpty)
+                const Text('لا توجد أحياء مسجلة في هذه المنطقة بعد', style: TextStyle(color: Colors.grey, fontSize: 12))
+              else ...[
+                Align(alignment: Alignment.centerRight, child: Text('الأحياء المخصصة (تستطيع اختيار أكثر من واحد):', style: TextStyle(fontSize: 12, color: Colors.grey[700]))),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: hoods.map((h) => FilterChip(
+                    label: Text(h, style: const TextStyle(fontSize: 13)),
+                    selected: selectedHoods.contains(h),
+                    onSelected: (sel) => setDialogState(() {
+                      if (sel) { selectedHoods.add(h); } else { selectedHoods.remove(h); }
+                    }),
+                  )).toList(),
+                ),
+              ],
+              if (selectedHoods.isEmpty && hoods.isNotEmpty)
+                const Padding(padding: EdgeInsets.only(top: 6), child: Text('بدون تحديد: سيرى الجابي كل أحياء المنطقة', style: TextStyle(color: Colors.orange, fontSize: 11))),
+            ])),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(onPressed: () async {
+                if (nameCtl.text.isEmpty || phoneCtl.text.isEmpty || (existing == null && passCtl.text.isEmpty)) {
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('جميع الحقول المطلوبة يجب أن تمتلئ'), backgroundColor: Colors.red));
+                  return;
+                }
+                final hn = selectedHoods.join(',');
+                try {
+                  final d = <String, dynamic>{'name': nameCtl.text, 'phone': phoneCtl.text, 'role': 'collector', 'zone': _arabicZone, 'neighborhood': hn};
+                  if (passCtl.text.isNotEmpty) d['password'] = passCtl.text;
+                  if (existing != null) { await ApiService.updateUser(existing['id'], d); }
+                  else { d['password'] = passCtl.text; await ApiService.createUser(d); }
+                  if (!mounted) return;
+                  Navigator.pop(ctx);
+                  _load();
+                } catch (e) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                }
+              }, child: Text(existing != null ? 'تحديث' : 'إضافة')),
+            ],
+          ),
         ),
       ),
     );
@@ -162,7 +192,7 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
                 const SizedBox(width: 12),
                 Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(c['name'] ?? '', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                  Text(c['zone'] ?? c['collector_zone'] ?? '', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+                  Text([c['zone'] ?? c['collector_zone'] ?? '', if ((c['neighborhood'] ?? '').toString().isNotEmpty) 'حي ${c['neighborhood']}'].join(' | '), style: TextStyle(color: Colors.grey[600], fontSize: 13)),
                 ])),
                 Text('\$${monthCollected.toStringAsFixed(0)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.green)),
               ]),

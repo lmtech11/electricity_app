@@ -2,20 +2,12 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 class ApiConfig {
-  // ⚠️ IMPORTANT: Change this IP to your computer's local IP
-  // Run 'ipconfig' in CMD to find your IPv4 address
-  // Example: 192.168.10.78
-  static const String _localIP = '172.20.10.4'; // CHANGE THIS
+  static const String _serverIP = '129.121.94.189';
+  static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
 
   static String get baseUrl {
-    if (kIsWeb) {
-      return 'http://localhost:3000';
-    } else if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-      return 'http://localhost:3000';
-    } else {
-      // Android or iOS real device
-      return 'http://$_localIP:3000';
-    }
+    if (_envBaseUrl.isNotEmpty) return _envBaseUrl;
+    return 'http://$_serverIP:3000';
   }
 
   static String get loginUrl => '$baseUrl/api/auth/login';
@@ -32,4 +24,10 @@ class ApiConfig {
   static String invoiceUrl(int id) => '$baseUrl/api/invoices/$id';
   static String get paymentsUrl => '$baseUrl/api/payments';
   static String pricingUrl(String zone) => '$baseUrl/api/pricing/$zone';
+  static String markPrintedUrl(int id) => '$baseUrl/api/invoices/$id/mark-printed';
+
+  static String invoiceCheckUrl(int subscriberId) =>
+      '$baseUrl/api/invoices/subscriber/$subscriberId';
+
+  static String get exchangeRateUrl => '$baseUrl/api/exchange-rate';
 }

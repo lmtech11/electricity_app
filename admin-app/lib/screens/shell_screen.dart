@@ -47,23 +47,72 @@ class _AdminShellState extends State<AdminShell> {
       child: Scaffold(
         body: Row(
           children: [
-            Theme(
-              data: ThemeData(
-                navigationRailTheme: NavigationRailThemeData(
-                  backgroundColor: const Color(0xFF0D47A1),
-                  indicatorColor: Colors.white24,
-                ),
+            Container(
+              width: 130,
+              color: const Color(0xFF0D47A1),
+              child: Column(
+                children: [
+                  const SizedBox(height: 20),
+                  const Text(
+'ادارة المولدات',
+                    style: TextStyle(color: Colors.white, fontSize: 11),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 20),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        children: [
+                          const Padding(
+                            padding: EdgeInsets.all(8),
+                            child: Column(children: [Icon(Icons.electrical_services, size: 36, color: Colors.white), Text('ادارة المولدات', style: TextStyle(color: Colors.white, fontSize: 11))]),
+                          ),
+                          const Divider(color: Colors.white30, thickness: 1),
+                          ..._navItems.asMap().entries.map((entry) {
+                            final index = entry.key;
+                            final e = entry.value;
+                            final isSelected = index == _currentIndex;
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              child: InkWell(
+                                onTap: () {
+                                  print('Nav tapped: ${e.label}');
+                                  setState(() => _currentIndex = index);
+                                },
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(e.icon, color: isSelected ? Colors.white : Colors.white70),
+                                    const SizedBox(height: 4),
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                                      child: Text(
+                                        e.label,
+                                        style: TextStyle(fontSize: 11, color: isSelected ? Colors.white : Colors.white70),
+                                        textAlign: TextAlign.center,
+                                        softWrap: true,
+                                        maxLines: 2,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ],
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: IconButton(
+                      icon: const Icon(Icons.arrow_back, color: Colors.white70),
+                      onPressed: () => Navigator.pop(context),
+                      tooltip: 'رجوع للمناطق',
+                    ),
+                  ),
+                ],
               ),
-              child: NavigationRail(
-              selectedIndex: _currentIndex,
-              onDestinationSelected: (i) => setState(() => _currentIndex = i),
-              labelType: NavigationRailLabelType.all,
-              leading: const Padding(
-                padding: EdgeInsets.all(8),
-                child: Column(children: [Icon(Icons.electrical_services, size: 36, color: Colors.white), Text('مولدات النور', style: TextStyle(color: Colors.white, fontSize: 11))]),
-              ),
-              destinations: _navItems.map((e) => NavigationRailDestination(icon: Icon(e.icon, color: Colors.white70), selectedIcon: Icon(e.icon, color: Colors.white), label: Text(e.label, style: TextStyle(fontSize: 12, color: _currentIndex == _navItems.indexOf(e) ? Colors.white : Colors.white70)))).toList(),
-            ),
             ),
             const VerticalDivider(width: 1),
             Expanded(child: _screens[_currentIndex]),

@@ -1,8 +1,90 @@
 const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
+const multer = require('multer');
+const XLSX = require('xlsx');
+const fs = require('fs');
 
+const upload = multer({ dest: 'uploads/' });
 const router = express.Router();
+
+router.post('/import-excel', auth, upload.single('file'), (req, res) => {
+  try {
+    const db = getDb();
+    const { ampere, zone } = req.body;
+    if (!req.file) return res.status(400).json({ error: 'الملف مطلوب' });
+    if (!ampere) return res.status(400).json({ error: 'الأمبير مطلوب' });
+    if (!zone) return res.status(400).json({ error: 'المنطقة مطلوبة' });
+
+    const zoneRow = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
+    if (!zoneRow) return res.status(400).json({ error: 'المنطقة غير موجودة' });
+    const zoneId = zoneRow.id;
+
+    const wb = XLSX.readFile(req.file.path);
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const data = XLSX.utils.sheet_to_json(ws, { defval: '' });
+    fs.unlinkSync(req.file.path);
+
+    if (data.length === 0) return res.json({ imported: 0, errors: [], message: 'الملف فارغ' });
+
+    const cols = Object.keys(data[0]);
+    console.log('Excel columns:', cols);
+
+    // Map column names or positions
+    const getVal = (row, idx, ...keys) => {
+      for (const k of keys) if (row[k] !== undefined && row[k] !== '') return String(row[k]).trim();
+      if (cols[idx] !== undefined && row[cols[idx]] !== undefined && row[cols[idx]] !== '') return String(row[cols[idx]]).trim();
+      const vals = Object.values(row);
+      return idx < vals.length ? String(vals[idx]).trim() : '';
+    };
+
+    const month = new Date().getMonth() + 1;
+    const year = new Date().getFullYear();
+    let imported = 0;
+    const errors = [];
+
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i];
+      const letter = getVal(row, 0, 'letter', 'Letter', 'الحرف', 'حرف');
+      const numCode = getVal(row, 1, 'number code', 'number_code', 'numCode', 'NumCode', 'رقم الكود', 'كود');
+      const name = getVal(row, 2, 'name', 'Name', 'NAME', 'الاسم', 'اسم');
+      const pastCounter = parseFloat(getVal(row, 3, 'past counter', 'past_counter', 'Past_Counter', 'العداد القديم', 'old counter').replace(/[^0-9.]/g, '')) || 0;
+      const newCounter = parseFloat(getVal(row, 4, 'new counter', 'new_counter', 'New_Counter', 'العداد الجديد', 'new Counter').replace(/[^0-9.]/g, '')) || 0;
+      const debts = parseFloat(getVal(row, 5, 'debts', 'Debts', 'الديون', 'دين', 'debt').replace(/[^0-9.]/g, '')) || 0;
+
+      if (!letter || !numCode || !name) {
+        errors.push(`الصف ${i + 2}: الحرف ورقم الكود والاسم مطلوبان`);
+        continue;
+      }
+
+      const fullCode = letter + '/' + numCode;
+
+      const initialReading = newCounter > 0 ? newCounter : pastCounter;
+
+      const subId = db.insert(
+        `INSERT INTO subscribers (name, address, zone, zone_id, ampere, neighborhood, meter_number, initial_reading)
+         VALUES (?, '', ?, ?, ?, ?, ?, ?)`,
+        [name, zone, zoneId, ampere, fullCode, fullCode, initialReading]
+      );
+
+      if (debts > 0) {
+        db.insert(
+          `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year)
+           VALUES (?, ?, 0, ?, ?)`,
+          [subId, debts, month, year]
+        );
+      }
+
+      imported++;
+    }
+
+    res.json({ imported, errors, message: `تم استيراد ${imported} مشترك${errors.length > 0 ? ' مع ' + errors.length + ' خطأ' : ''}` });
+  } catch (err) {
+    console.error('Import error:', err);
+    if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    res.status(500).json({ error: 'خطأ داخلي' });
+  }
+});
 
 function toNum(v) {
   if (v == null) return 0;
@@ -99,7 +181,19 @@ router.get('/zone/:zone', auth, (req, res) => {
   try {
     const db = getDb();
     const { zone } = req.params;
-    const subscribers = db.all('SELECT s.* FROM subscribers s WHERE s.zone = ? AND s.is_active = 1 ORDER BY s.name', [zone]);
+    let sql = 'SELECT s.* FROM subscribers s WHERE s.zone = ? AND s.is_active = 1';
+    const params = [zone];
+    const hoodInput = req.query.neighborhood || (req.user.role === 'collector' ? req.user.neighborhood : '');
+    if (hoodInput) {
+      const hoods = String(hoodInput).split(',').map(h => h.trim()).filter(Boolean);
+      if (hoods.length > 0) {
+        const col = "substr(coalesce(s.neighborhood, s.meter_number, ''), 1, instr(coalesce(s.neighborhood, s.meter_number, ''), '/') - 1)";
+        sql += hoods.length === 1 ? ` AND ${col} = ?` : ` AND ${col} IN (${hoods.map(() => '?').join(',')})`;
+        params.push(...hoods);
+      }
+    }
+    sql += ' ORDER BY s.name';
+    const subscribers = db.all(sql, params);
     const enriched = subscribers.map(sub => {
       const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
       const ampereStr = ampToStr(sub.ampere);
@@ -110,6 +204,20 @@ router.get('/zone/:zone', auth, (req, res) => {
       return { ...castSubscriber(sub), monthly_rate: pricing ? pricing.monthly_rate : 0, hasReadingThisMonth: !!hasReading, lastReading: lastReading ? castReading(lastReading) : null, debtTotal };
     });
     res.json(enriched);
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+router.get('/hoods', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { zone } = req.query;
+    const rows = db.all(`
+      SELECT DISTINCT substr(coalesce(s.neighborhood, s.meter_number, ''), 1, instr(coalesce(s.neighborhood, s.meter_number, ''), '/') - 1) as hood
+      FROM subscribers s
+      WHERE ${zone ? 's.zone = ? AND' : ''} coalesce(s.neighborhood, s.meter_number, '') LIKE '%/%'
+    `, zone ? [zone] : []);
+    const hoods = rows.map(r => r.hood).filter(Boolean).sort();
+    res.json({ hoods });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -153,30 +261,36 @@ router.get('/:id', auth, (req, res) => {
 router.post('/', auth, (req, res) => {
   try {
     const db = getDb();
-    const { name, address, zone, ampere, neighborhood, initial_reading } = req.body;
+    const { name, address, zone, ampere, neighborhood, initial_reading, meter_number } = req.body;
     if (!name || !zone || !ampere || !address) return res.status(400).json({ error: 'الاسم والمنطقة والأمبير والعنوان مطلوبة' });
     const reading = toNum(initial_reading);
     if (initial_reading !== undefined && (reading < 0 || isNaN(reading))) return res.status(400).json({ error: 'الرجاء إدخال قراءة العداد الابتدائية' });
 
     const baseName = (neighborhood || '').trim();
     let finalNeighborhood = baseName;
-    if (baseName) {
-      const row = db.get(
-        'SELECT COUNT(*) as total FROM subscribers WHERE zone = ? AND neighborhood LIKE ? AND is_active = 1',
-        [zone, baseName + '\\%']
-      );
-      finalNeighborhood = baseName + '\\' + ((row?.total || 0) + 1);
-    }
-
-    // Auto-generate meter_number from neighborhood letter + sequential count
-    const baseLetter = baseName; // e.g. "س"
     let meterNumber = '';
-    if (baseLetter) {
-      const countRow = db.get(
-        'SELECT COUNT(*) as total FROM subscribers WHERE zone = ? AND meter_number LIKE ?',
-        [zone, baseLetter + '/%']
-      );
-      meterNumber = baseLetter + '/' + ((countRow?.total || 0) + 1);
+
+    if (baseName) {
+      // Extract a number the admin may have provided (letter/number) -> otherwise auto-assign
+      const m = /^[\u0600-\u06FF]+\s*[\/\\]\s*(\d+)\s*$/.exec((meter_number || '').trim());
+      const requestedNumber = m ? parseInt(m[1], 10) : null;
+
+      let number = null;
+      if (requestedNumber !== null) {
+        const dup = db.get('SELECT id FROM subscribers WHERE zone = ? AND meter_number = ?', [zone, baseName + '/' + requestedNumber]);
+        if (dup) return res.status(400).json({ error: 'هذا الرقم محجوز مسبقاً في الحي ' + baseName });
+        number = requestedNumber;
+      } else {
+        // Auto: next number = max number of the series + 1 (admin can fill gaps manually)
+        const maxRow = db.get(
+          "SELECT COALESCE(MAX(CAST(substr(meter_number, instr(meter_number, '/') + 1) AS INTEGER) + 1), 1) as m FROM subscribers WHERE zone = ? AND meter_number LIKE ?",
+          [zone, baseName + '/%']
+        );
+        number = maxRow?.m || 1;
+      }
+
+      meterNumber = baseName + '/' + number;
+      finalNeighborhood = baseName + '/' + number;
     }
 
     let zoneId = null;

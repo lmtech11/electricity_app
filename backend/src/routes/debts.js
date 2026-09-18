@@ -59,6 +59,7 @@ router.post('/settle/:id', auth, (req, res) => {
     if (!debt) return res.status(404).json({ error: 'الدين غير موجود' });
     if (debt.settled) return res.status(400).json({ error: 'الدين مسوّى مسبقاً' });
 
+    db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, debt.subscriber_id, Number(debt.amount)]);
     db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
     res.json({ message: 'تم تسوية الدين' });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
@@ -75,11 +76,13 @@ router.post('/settle/:id/partial', auth, (req, res) => {
     if (debt.settled) return res.status(400).json({ error: 'الدين مسوّى مسبقاً' });
 
     if (amount >= debt.amount) {
+      db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, debt.subscriber_id, Number(debt.amount)]);
       db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
       return res.json({ message: 'تم تسوية الدين بالكامل' });
     }
 
     const remainder = debt.amount - amount;
+    db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, debt.subscriber_id, Number(amount)]);
     db.run('UPDATE debts SET amount = ? WHERE id = ?', [amount, debt.id]);
     db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
 
@@ -109,7 +112,22 @@ router.post('/carry-over', auth, (req, res) => {
       grouped[key] += d.amount;
     });
 
-    res.json({ message: 'تمت معالجة الترحيل', count: openDebts.length });
+    let carried = 0;
+    for (const subscriber_id of Object.keys(grouped)) {
+      const existing = db.get(
+        'SELECT id FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
+        [Number(subscriber_id), currentMonth, currentYear]
+      );
+      if (!existing) {
+        db.insert(
+          'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
+          [Number(subscriber_id), grouped[subscriber_id], currentMonth, currentYear]
+        );
+        carried++;
+      }
+    }
+
+    res.json({ message: 'تمت معالجة الترحيل', count: openDebts.length, carried });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 

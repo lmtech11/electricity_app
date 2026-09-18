@@ -2,11 +2,16 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart' show kIsWeb;
 
 class ApiConfig {
+  // Production/override URL supplied at build time, e.g.:
+  //   flutter build appbundle --release --dart-define=API_BASE_URL=https://api.yourdomain.com
+  // When empty (no --dart-define), falls back to the local dev defaults below.
+  static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
+
   static String get baseUrl {
-    if (kIsWeb) return 'http://localhost:3000';
-    if (Platform.isWindows) return 'http://localhost:3000';
-    // Real Android device - change IP to your computer's IP
-    return 'http://192.168.10.78:3000';
+    if (_envBaseUrl.isNotEmpty) return _envBaseUrl;
+    if (kIsWeb) return 'http://129.121.94.189:3000';
+    if (Platform.isWindows) return 'http://129.121.94.189:3000';
+    return 'http://129.121.94.189:3000';
   }
 
   static String get loginUrl => '$baseUrl/api/auth/login';
@@ -14,6 +19,7 @@ class ApiConfig {
   static String collectorStatsUrl(int id) =>
       '$baseUrl/api/collectors/$id/stats';
   static String get subscribersUrl => '$baseUrl/api/subscribers';
+  static String get importExcelUrl => '$baseUrl/api/subscribers/import-excel';
   static String subscriberUrl(int id) => '$baseUrl/api/subscribers/$id';
   static String get invoicesUrl => '$baseUrl/api/invoices';
   static String get paymentsUrl => '$baseUrl/api/payments';
@@ -34,10 +40,29 @@ class ApiConfig {
   static String pricingAmpereUrl(String zone, String ampere) => '$baseUrl/api/pricing/$zone/$ampere';
   static String pricingKwhUrl(String zone) => '$baseUrl/api/pricing/kwh/$zone';
 
+  static String generatorsUrl(String zone) => '$baseUrl/api/generators/$zone';
+
   static String expensesFuelUrl(String zone) => '$baseUrl/api/expenses/fuel/$zone';
   static String expensesFuelByIdUrl(int id) => '$baseUrl/api/expenses/fuel/$id';
   static String expensesOilUrl(String zone) => '$baseUrl/api/expenses/oil/$zone';
   static String expensesOilByIdUrl(int id) => '$baseUrl/api/expenses/oil/$id';
   static String expensesSettingsUrl(String zone) => '$baseUrl/api/expenses/settings/$zone';
   static String expensesSummaryUrl(String zone) => '$baseUrl/api/expenses/summary/$zone';
+
+  static String generalExpenseCategoriesUrl(String zone) => '$baseUrl/api/general-expenses/categories/$zone';
+  static String generalExpenseCategoryUrl(String zone) => '$baseUrl/api/general-expenses/category/$zone';
+  static String generalExpenseCategoryByIdUrl(int id) => '$baseUrl/api/general-expenses/category/$id';
+  static String generalExpensesUrl(String zone) => '$baseUrl/api/general-expenses/$zone';
+  static String generalExpenseByIdUrl(int id) => '$baseUrl/api/general-expenses/$id';
+
+  static String annualSubscribersUrl(String zone) => '$baseUrl/api/annual-subscribers/$zone';
+  static String annualSubscriberUrl(int id) => '$baseUrl/api/annual-subscribers/$id';
+  static String annualSubscriberPayUrl(int id) => '$baseUrl/api/annual-subscribers/$id/pay';
+  static String annualSubscriberHistoryUrl(int id) => '$baseUrl/api/annual-subscribers/$id/history';
+
+  static String annualReportUrl(String zone, int year) => '$baseUrl/api/annual-report/$zone/$year';
+
+  static String get exchangeRateUrl => '$baseUrl/api/exchange-rate';
+
+  static String get readingsUrl => '$baseUrl/api/readings';
 }

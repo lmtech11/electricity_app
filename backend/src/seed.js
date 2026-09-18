@@ -40,8 +40,8 @@ async function seed() {
     db.insert('INSERT INTO generators (zone_id, name) VALUES (?, ?)', [g.zone_id, g.name]);
   }
 
-  const defaultSinglePhase = ['6A','10A','16A','20A','25A','30A','35A','40A','50A'];
-  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×30A','3×40A','3×50A','3×60A','3×80A','3×100A'];
+  const defaultSinglePhase = ['6A','10A','16A','20A','25A','32A','35A','40A','50A'];
+  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×32A','3×40A','3×50A','3×60A','3×80A','3×100A'];
   const defaultAmperes = [...defaultSinglePhase, ...defaultThreePhase];
   for (const zone of ['الباروك', 'بيصور']) {
     for (const ampere of defaultAmperes) {
@@ -49,7 +49,7 @@ async function seed() {
     }
   }
 
-  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['أحمد المدير', '03000001', 'admin', 'admin123', null, null]);
+  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['أحمد المدير', '03900705', 'admin', 'Faysal@2026', null, null]);
   db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['خالد الجابي', '03000002', 'collector', 'col123', 'الباروك', zoneBarouk]);
   db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['محمود الجابي', '03000003', 'collector', 'col123', 'الباروك', zoneBarouk]);
   db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['سامر القابض', '03000004', 'collector', 'col123', 'بيصور', zoneBaissour]);
@@ -97,7 +97,7 @@ async function seed() {
   });
 
   console.log('Seed complete!');
-  console.log('Admin: 03000001 / admin123');
+  console.log('Admin: 03900705 / Faysal@2026');
   console.log('Collectors: 03000002, 03000003 (الباروك), 03000004, 03000005 (بيصور) / col123');
   process.exit(0);
 }

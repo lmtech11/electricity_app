@@ -32,6 +32,9 @@ router.post('/', auth, upload.single('photo'), (req, res) => {
     const sub = db.get('SELECT * FROM subscribers WHERE id = ?', [subscriber_id]);
     if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
 
+    const dup = db.get('SELECT id FROM readings WHERE subscriber_id = ? AND month = ? AND year = ?', [subscriber_id, month, year]);
+    if (dup) return res.status(400).json({ error: 'تم تسجيل قراءة لهذا المشترك في هذا الشهر مسبقاً' });
+
     const consumption = Number(new_reading) - Number(old_reading);
     function ampToStr(v) {
       if (typeof v === 'number') return Math.round(v) + 'A';

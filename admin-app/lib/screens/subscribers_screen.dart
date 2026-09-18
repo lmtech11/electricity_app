@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:file_picker/file_picker.dart';
 import '../services/api_service.dart';
 
 class SubscribersScreen extends StatefulWidget {
@@ -17,11 +18,24 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
   String _searchQuery = '';
   final _searchController = TextEditingController();
 
+  // Extract letter + number from a meter code like ت/1, ت\1, or plain 5
+  (String, int) _parseMeterCode(dynamic s) {
+    final code = (s['meter_number'] as String? ?? '').trim();
+    final digits = code.replaceAll(RegExp(r'[^0-9]'), '');
+    final num = int.tryParse(digits) ?? 999999;
+    if (!code.contains(RegExp(r'[/\\]'))) return ('', num);
+    final letter = code.split(RegExp(r'[/\\]')).first.trim();
+    return (letter, num);
+  }
+
   List<dynamic> get _filteredSubscribers {
-    return _subscribers.where((s) {
-      if (_selectedNeighborhood != null && !(s['neighborhood'] as String? ?? '').startsWith(_selectedNeighborhood!)) return false;
+    final result = _subscribers.where((s) {
+      if (_selectedNeighborhood != null) {
+        final letter = (s['neighborhood'] as String? ?? '').split(RegExp(r'[/\\]')).first.trim();
+        if (letter != _selectedNeighborhood!) return false;
+      }
       if (_selectedAmpere != null) {
-        final a = '${(s['ampere'] as num?)?.toInt() ?? 0}A';
+        final a = (s['ampere'] as String?) ?? '';
         if (a != _selectedAmpere) return false;
       }
       if (_searchQuery.isNotEmpty) {
@@ -30,6 +44,14 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
       }
       return true;
     }).toList();
+    result.sort((a, b) {
+      final (aLetter, aNum) = _parseMeterCode(a);
+      final (bLetter, bNum) = _parseMeterCode(b);
+      final letterCmp = aLetter.compareTo(bLetter);
+      if (letterCmp != 0) return letterCmp;
+      return aNum.compareTo(bNum);
+    });
+    return result;
   }
 
   List<String> get _uniqueNeighborhoods {
@@ -37,7 +59,7 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
     for (final s in _subscribers) {
       final n = s['neighborhood'] as String?;
       if (n != null && n.isNotEmpty) {
-        final base = n.split('\\').first.trim();
+        final base = n.split(RegExp(r'[/\\]')).first.trim();
         if (base.isNotEmpty) set.add(base);
       }
     }
@@ -46,7 +68,8 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
     return list;
   }
 
-  static const _amperes = ['1A', '2A', '3A', '5A', '10A'];
+  static const _singlePhase = ['6A','10A','16A','20A','25A','32A','35A','40A','50A'];
+  static const _threePhase = ['3×10A','3×16A','3×20A','3×32A','3×40A','3×50A','3×60A','3×80A','3×100A'];
 
   @override
   void initState() { super.initState(); _load(); }
@@ -138,7 +161,19 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
               child: Text('الكل', style: TextStyle(fontWeight: _selectedAmpere == null ? FontWeight.bold : null)),
               onPressed: () { setState(() { _selectedAmpere = null; }); Navigator.pop(ctx); },
             ),
-            ..._amperes.map((a) => SimpleDialogOption(
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+              child: Text('--- أحادي ---', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.grey[500])),
+            ),
+            ..._singlePhase.map((a) => SimpleDialogOption(
+              child: Text(a, style: TextStyle(fontWeight: _selectedAmpere == a ? FontWeight.bold : null)),
+              onPressed: () { setState(() { _selectedAmpere = a; }); Navigator.pop(ctx); },
+            )),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+              child: Text('--- ثلاثي ---', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.grey[500])),
+            ),
+            ..._threePhase.map((a) => SimpleDialogOption(
               child: Text(a, style: TextStyle(fontWeight: _selectedAmpere == a ? FontWeight.bold : null)),
               onPressed: () { setState(() { _selectedAmpere = a; }); Navigator.pop(ctx); },
             )),
@@ -151,19 +186,118 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
   Map<String, List<dynamic>> _groupByAmpere(List<dynamic> subs) {
     final groups = <String, List<dynamic>>{};
     for (final s in subs) {
-      final a = '${(s['ampere'] as num?)?.toInt() ?? 0}A';
+      final a = (s['ampere'] as String?) ?? '';
       groups.putIfAbsent(a, () => []).add(s);
     }
-    final order = ['1A', '2A', '3A', '5A', '10A'];
+    final order = [..._singlePhase, ..._threePhase];
     final sorted = <String, List<dynamic>>{};
     for (final k in order) { if (groups.containsKey(k)) sorted[k] = groups[k]!; }
     for (final k in groups.keys) { if (!sorted.containsKey(k)) sorted[k] = groups[k]!; }
     return sorted;
   }
 
+  Future<void> _showImportDialog() async {
+    String? selectedAmpere;
+    String? selectedZone;
+    final zones = _subscribers.map((s) => (s['zone'] as String? ?? '').trim()).where((z) => z.isNotEmpty).toSet().toList()..sort();
+    bool importing = false;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('استيراد من Excel'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('اختر ملف Excel وحدد الأمبير والمنطقة للمشتركين الجدد'),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  decoration: const InputDecoration(
+                    labelText: 'المنطقة',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: zones.map((z) => DropdownMenuItem(value: z, child: Text(z))).toList(),
+                  onChanged: (v) => setDialogState(() => selectedZone = v),
+                ),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  decoration: const InputDecoration(
+                    labelText: 'الأمبير',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: [
+                    ..._singlePhase.map((a) => DropdownMenuItem(value: a, child: Text(a))),
+                    ..._threePhase.map((a) => DropdownMenuItem(value: a, child: Text(a))),
+                  ],
+                  onChanged: (v) => setDialogState(() => selectedAmpere = v),
+                ),
+                const SizedBox(height: 16),
+                if (importing)
+                  const Column(children: [CircularProgressIndicator(), SizedBox(height: 8), Text('جاري الاستيراد...')]),
+                if (!importing)
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      icon: const Icon(Icons.file_upload),
+                      label: const Text('اختيار ملف Excel'),
+                      style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 12)),
+                      onPressed: (selectedAmpere == null || selectedZone == null) ? null : () async {
+                        final result = await FilePicker.platform.pickFiles(
+                          type: FileType.custom,
+                          allowedExtensions: ['xlsx', 'xls'],
+                        );
+                        if (result == null || result.files.single.path == null) return;
+                        setDialogState(() => importing = true);
+                        try {
+                          final resp = await ApiService.importSubscribersFromExcel(
+                            result.files.single.path!,
+                            selectedAmpere!,
+                            selectedZone!,
+                          );
+                          if (!ctx.mounted) return;
+                          Navigator.pop(ctx);
+                          _load();
+                          final msg = resp['message'] ?? 'تم الاستيراد';
+                          final errs = resp['errors'] as List? ?? [];
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: Text(errs.isNotEmpty ? '$msg\n${errs.join('\n')}' : msg),
+                            backgroundColor: errs.isEmpty ? Colors.green : Colors.orange,
+                          ));
+                        } catch (e) {
+                          setDialogState(() => importing = false);
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: Text('خطأ: $e'),
+                            backgroundColor: Colors.red,
+                          ));
+                        }
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Directionality(textDirection: TextDirection.rtl, child: Scaffold(
-    appBar: AppBar(title: const Text('المشتركون')),
+    appBar: AppBar(
+      title: const Text('المشتركون'),
+      actions: [
+        IconButton(
+          icon: const Icon(Icons.file_upload),
+          tooltip: 'استيراد من Excel',
+          onPressed: _showImportDialog,
+        ),
+      ],
+    ),
     body: Column(children: [
       Padding(
         padding: const EdgeInsets.all(12),
@@ -264,7 +398,7 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
               DataCell(Text(s['name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0D47A1)))),
               DataCell(Text(s['zone'] ?? '')),
               DataCell(Text(s['neighborhood'] ?? '')),
-              DataCell(Text('${(s['ampere'] as num?)?.toInt() ?? 0}A')),
+              DataCell(Text((s['ampere'] as String?) ?? '')),
               DataCell(Chip(label: Text(s['is_active'] == 1 ? 'نشط' : 'غير نشط', style: const TextStyle(color: Colors.white, fontSize: 10)), backgroundColor: s['is_active'] == 1 ? Colors.green : Colors.grey, padding: EdgeInsets.zero, materialTapTargetSize: MaterialTapTargetSize.shrinkWrap)),
               DataCell(_photoIcon(s)),
               DataCell(Text('\$${((s['debtTotal'] as num?) ?? 0).toStringAsFixed(2)}', style: TextStyle(color: (s['debtTotal'] ?? 0) > 0 ? Colors.red : null))),
@@ -296,7 +430,7 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
             TextSpan(text: '${s['zone'] ?? ''}'),
             if (s['neighborhood'] != null && (s['neighborhood'] as String).isNotEmpty)
               TextSpan(text: ' | ${s['neighborhood']}'),
-            TextSpan(text: ' | ${(s['ampere'] as num?)?.toInt() ?? 0}A'),
+            TextSpan(text: ' | ${(s['ampere'] as String?) ?? ''}'),
           ])),
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
             if ((s['debtTotal'] ?? 0) > 0)

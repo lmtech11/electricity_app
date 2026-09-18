@@ -84,7 +84,7 @@ class ApiService {
       }
     }
     print('خطأ ${res.statusCode}: ${res.body}');
-    throw Exception('فشل الحذف');
+    throw Exception(_extractError(res.body));
   }
 
   static Future<Map<String, dynamic>> getDashboardStats({int? month, int? year}) async {
@@ -115,6 +115,11 @@ class ApiService {
     final p = <String, String>{};
     if (zone != null) p['zone'] = zone;
     return await _get(ApiConfig.collectorsUrl, params: p.isNotEmpty ? p : null);
+  }
+
+  static Future<List<String>> getNeighborhoods(String zone) async {
+    final res = await _get('${ApiConfig.subscribersUrl}/hoods', params: {'zone': zone});
+    return ((res as Map<String, dynamic>)['hoods'] as List<dynamic>? ?? []).cast<String>();
   }
 
   static Future<Map<String, dynamic>> getCollectorStats(int id, {int? month, int? year}) async {
@@ -259,5 +264,76 @@ class ApiService {
 
   static Future<Map<String, dynamic>> getExpenseSummary(String zone, {required int month, required int year}) async {
     return await _get(ApiConfig.expensesSummaryUrl(zone), params: {'month': month.toString(), 'year': year.toString()});
+  }
+
+  static Future<List<dynamic>> getGenerators(String zone) async =>
+      await _get(ApiConfig.generatorsUrl(zone));
+
+  static Future<List<dynamic>> getGeneralExpenseCategories(String zone) async =>
+      await _get(ApiConfig.generalExpenseCategoriesUrl(zone));
+  static Future<Map<String, dynamic>> addGeneralExpenseCategory(String zone, String name) async =>
+      await _post(ApiConfig.generalExpenseCategoryUrl(zone), body: {'name': name});
+  static Future<void> deleteGeneralExpenseCategory(int id) async =>
+      await _delete(ApiConfig.generalExpenseCategoryByIdUrl(id));
+
+  static Future<List<dynamic>> getGeneralExpenses(String zone, {int? month, int? year, int? categoryId}) async {
+    final p = <String, String>{};
+    if (month != null) p['month'] = month.toString();
+    if (year != null) p['year'] = year.toString();
+    if (categoryId != null) p['category_id'] = categoryId.toString();
+    return await _get(ApiConfig.generalExpensesUrl(zone), params: p.isNotEmpty ? p : null);
+  }
+  static Future<Map<String, dynamic>> addGeneralExpense(String zone, Map<String, dynamic> data) async =>
+      await _post(ApiConfig.generalExpensesUrl(zone), body: data);
+  static Future<void> deleteGeneralExpense(int id) async =>
+      await _delete(ApiConfig.generalExpenseByIdUrl(id));
+
+  static Future<List<dynamic>> getAnnualSubscribers(String zone) async =>
+      await _get(ApiConfig.annualSubscribersUrl(zone));
+  static Future<Map<String, dynamic>> addAnnualSubscriber(String zone, Map<String, dynamic> data) async =>
+      await _post(ApiConfig.annualSubscribersUrl(zone), body: data);
+  static Future<void> updateAnnualSubscriber(int id, Map<String, dynamic> data) async =>
+      await _put(ApiConfig.annualSubscriberUrl(id), body: data);
+  static Future<void> deleteAnnualSubscriber(int id) async =>
+      await _delete(ApiConfig.annualSubscriberUrl(id));
+  static Future<Map<String, dynamic>> payAnnualSubscriber(int id, Map<String, dynamic> data) async =>
+      await _post(ApiConfig.annualSubscriberPayUrl(id), body: data);
+  static Future<List<dynamic>> getAnnualSubscriberHistory(int id) async =>
+      await _get(ApiConfig.annualSubscriberHistoryUrl(id));
+
+  static Future<Map<String, dynamic>> getAnnualReport(String zone, int year) async =>
+      await _get(ApiConfig.annualReportUrl(zone, year));
+
+  static Future<Map<String, dynamic>> importSubscribersFromExcel(String filePath, String ampere, String zone) async {
+    final uri = Uri.parse(ApiConfig.importExcelUrl);
+    final request = http.MultipartRequest('POST', uri);
+    request.headers.addAll(await _h());
+    request.fields['ampere'] = ampere;
+    request.fields['zone'] = zone;
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed = await request.send();
+    final res = await http.Response.fromStream(streamed);
+    if (res.statusCode == 200) {
+      try { return jsonDecode(res.body); } catch (_) { throw Exception('فشل تحليل البيانات'); }
+    }
+    throw Exception(_extractError(res.body));
+  }
+
+  static Future<Map<String, dynamic>> generateBatchInvoices(String zone, int month, int year) async {
+    return await _post('${ApiConfig.invoicesUrl}/generate-batch', body: {
+      'zone': zone,
+      'month': month,
+      'year': year,
+    });
+  }
+
+  static Future<Map<String, dynamic>> addReading(Map<String, dynamic> data) async =>
+      await _post(ApiConfig.readingsUrl, body: data);
+
+  static Future<Map<String, dynamic>> getExchangeRate() async =>
+      await _get(ApiConfig.exchangeRateUrl);
+
+  static Future<void> updateExchangeRate(double rate) async {
+    await _put(ApiConfig.exchangeRateUrl, body: {'rate': rate});
   }
 }

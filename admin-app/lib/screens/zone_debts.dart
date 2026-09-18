@@ -58,6 +58,42 @@ class _ZoneDebtsState extends State<ZoneDebts> {
     }
   }
 
+  Future<void> _settle(int id) async {
+    final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
+      title: const Text('تسوية الدين'),
+      content: const Text('هل أنت متأكد من تسوية هذا الدين بالكامل؟'),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')), ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تسوية'))],
+    )));
+    if (confirm != true) return;
+    try { await ApiService.settleDebt(id); if (!mounted) return; ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تسوية الدين'), backgroundColor: Colors.green)); _load(); }
+    catch (e) { if (!mounted) return; ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red)); }
+  }
+
+  Future<void> _partialSettle(int id, double currentAmount) async {
+    final amountCtl = TextEditingController();
+    final result = await showDialog<double>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
+      title: const Text('تسوية جزئية'),
+      content: TextField(
+        controller: amountCtl, keyboardType: TextInputType.number,
+        decoration: InputDecoration(labelText: 'المبلغ (الحد الأقصى: \$${currentAmount.toStringAsFixed(2)})', border: const OutlineInputBorder()),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+        ElevatedButton(onPressed: () {
+          final amt = double.tryParse(amountCtl.text);
+          if (amt == null || amt <= 0 || amt > currentAmount) {
+            ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('مبلغ غير صالح'), backgroundColor: Colors.red));
+            return;
+          }
+          Navigator.pop(ctx, amt);
+        }, child: const Text('تسوية')),
+      ],
+    )));
+    if (result == null) return;
+    try { await ApiService.partialSettleDebt(id, result); if (!mounted) return; ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تمت التسوية الجزئية'), backgroundColor: Colors.green)); _load(); }
+    catch (e) { if (!mounted) return; ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red)); }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Directionality(
@@ -164,11 +200,19 @@ class _ZoneDebtsState extends State<ZoneDebts> {
             Text('الشهر الأصلي: ${d['originalMonth'] ?? 'N/A'}'),
             Text('كم شهر مضى: ${d['monthsPassed'] ?? 0} شهر'),
             const SizedBox(height: 12),
-            ElevatedButton(
-              onPressed: () {
-                // TODO: Show settlement dialog
-              },
-              child: const Text('تسوية'),
+            Row(
+              children: [
+                ElevatedButton(
+                  onPressed: () => _settle((d['id'] as num).toInt()),
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white),
+                  child: const Text('تسوية'),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: () => _partialSettle((d['id'] as num).toInt(), ((d['amount'] as num?) ?? 0).toDouble()),
+                  child: const Text('تسوية جزئية'),
+                ),
+              ],
             ),
           ],
         ),

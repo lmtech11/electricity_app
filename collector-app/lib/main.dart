@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'services/auth_service.dart';
 import 'screens/login_screen.dart';
 import 'screens/dashboard_screen.dart';
 
-void main() {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await GoogleFonts.pendingFonts([GoogleFonts.notoSansArabic()]);
   runApp(const MyApp());
 }
 
@@ -14,14 +16,15 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'مولدات النور',
+      title: 'ادارة المولدات',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        primarySwatch: Colors.green,
-        primaryColor: const Color(0xFF1B5E20),
-        scaffoldBackgroundColor: Colors.grey[50],
+        primarySwatch: Colors.blue,
+        primaryColor: const Color(0xFF0D47A1),
+        scaffoldBackgroundColor: Colors.white,
         cardTheme: CardThemeData(elevation: 2, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8))),
-        appBarTheme: const AppBarTheme(backgroundColor: Color(0xFF1B5E20), foregroundColor: Colors.white, elevation: 0),
+        appBarTheme: const AppBarTheme(backgroundColor: Color(0xFF0D47A1), foregroundColor: Colors.white, elevation: 0),
+        dividerTheme: const DividerThemeData(space: 0),
       ),
       home: const AuthGate(),
     );

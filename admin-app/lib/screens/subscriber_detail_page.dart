@@ -35,78 +35,94 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
     } catch (e) { if (mounted) setState(() => _loading = false); }
   }
 
-  void _showDiscountDialog() {
+  void _showDiscountDialogForInvoice(Map<String, dynamic> invoice) {
     final amtCtrl = TextEditingController();
     final reasonCtrl = TextEditingController();
-    final now = DateTime.now();
-    final currentMonth = now.month;
-    final currentYear = now.year;
-
-    final currentInvoice = (_data!['invoices'] as List<dynamic>? ?? []).whereType<Map<String, dynamic>>().firstWhere(
-      (i) => _toInt(i['month']) == currentMonth && _toInt(i['year']) == currentYear,
-      orElse: () => <String, dynamic>{},
-    );
-    final hasInvoice = currentInvoice.isNotEmpty;
-    final invoiceTotal = _toDouble(currentInvoice['total']);
+    final invoiceId = _toInt(invoice['id']);
+    final invMonth = _toInt(invoice['month']);
+    final invYear = _toInt(invoice['year']);
+    final currentTotal = _toDouble(invoice['total']);
 
     showDialog(
       context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          title: Text('خصم - ${_data!['name'] ?? ''}'),
-          content: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(
-              controller: amtCtrl,
-              keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: 'مبلغ الخصم بالدولار',
-                prefixText: '\$ ',
-                border: const OutlineInputBorder(),
-              ),
+      builder: (ctx) {
+        double discountAmount = 0;
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) => Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              title: Text('إضافة خصم - فاتورة #${invoice['invoice_number'] ?? invoice['id']}'),
+              content: Column(mainAxisSize: MainAxisSize.min, children: [
+                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                  const Text('المبلغ الحالي:'),
+                  Text('\$${currentTotal.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                ]),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: amtCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                    labelText: 'مبلغ الخصم بالدولار',
+                    prefixText: '\$ ',
+                    border: const OutlineInputBorder(),
+                  ),
+                  onChanged: (v) {
+                    setDialogState(() {
+                      discountAmount = double.tryParse(v) ?? 0;
+                    });
+                  },
+                ),
+                const SizedBox(height: 8),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                  const Text('المبلغ بعد الخصم:'),
+                  Text('\$${(currentTotal - discountAmount).toStringAsFixed(2)}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                      color: discountAmount > 0 ? const Color(0xFF0D47A1) : Colors.black,
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: reasonCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'السبب (اختياري)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ]),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+                ElevatedButton(onPressed: () async {
+                  final amount = double.tryParse(amtCtrl.text);
+                  if (amount == null || amount <= 0) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  if (amount > currentTotal) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الخصم أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  try {
+                    await ApiService.createDiscount({
+                      'invoice_id': invoiceId,
+                      'amount': amount,
+                      'reason': reasonCtrl.text,
+                    });
+                    if (!mounted) return;
+                    Navigator.pop(ctx);
+                    _load();
+                  } catch (e) {
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                  }
+                }, child: const Text('تطبيق')),
+              ],
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: reasonCtrl,
-              decoration: const InputDecoration(
-                labelText: 'السبب (اختياري)',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            if (!hasInvoice) ...[
-              const SizedBox(height: 8),
-              const Text('لا توجد فاتورة لهذا الشهر. سيتم تطبيق الخصم عند إنشاء الفاتورة.', style: TextStyle(color: Colors.orange, fontSize: 12)),
-            ],
-          ]),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            ElevatedButton(onPressed: () async {
-              final amount = double.tryParse(amtCtrl.text);
-              if (amount == null || amount <= 0) {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
-                return;
-              }
-              if (hasInvoice && amount > invoiceTotal) {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الخصم أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
-                return;
-              }
-              try {
-                await ApiService.createDiscount({
-                  'subscriber_id': widget.subscriberId,
-                  'amount': amount,
-                  'reason': reasonCtrl.text,
-                });
-                if (!mounted) return;
-                Navigator.pop(ctx);
-                _load();
-              } catch (e) {
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
-              }
-            }, child: const Text('تطبيق الخصم')),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -125,19 +141,13 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                   Text(_data!['name'] ?? '', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
                   const Divider(),
                   _infoRow('العنوان', _data!['address'] ?? ''),
+                  _infoRow('رقم العداد', _data!['meter_number'] ?? ''),
                   _infoRow('المنطقة/الحي', _data!['neighborhood'] ?? ''),
                   _infoRow('المنطقة', _data!['zone_name'] ?? _data!['zone'] ?? ''),
                   _infoRow('الأمبير', _data!['ampere']?.toString() ?? ''),
                   _infoRow('القراءة الابتدائية', _toDouble(_data!['initial_reading']).toStringAsFixed(1)),
                   _infoRow('السعر الشهري', '\$${_toDouble(_data!['monthly_rate']).toStringAsFixed(2)}'),
                   _infoRow('إجمالي الديون', '\$${_toDouble(_data!['total_debt'] ?? _data!['debtTotal']).toStringAsFixed(2)}', valueColor: _toDouble(_data!['total_debt'] ?? _data!['debtTotal']) > 0 ? Colors.red : null),
-                  const SizedBox(height: 12),
-                  SizedBox(width: double.infinity, child: ElevatedButton.icon(
-                    onPressed: _showDiscountDialog,
-                    icon: const Icon(Icons.discount),
-                    label: const Text('إضافة خصم'),
-                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white),
-                  )),
                 ]))),
                 const SizedBox(height: 16),
                 _buildExpandableSection(
@@ -147,9 +157,9 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                   content: () => (_data!['invoices'] as List? ?? []).map((i) {
                     final invMonth = _toInt(i['month']);
                     final invYear = _toInt(i['year']);
-                    final invDiscounts = _discounts.where((d) => _toInt(d['month']) == invMonth && _toInt(d['year']) == invYear).toList();
-                    final totalDiscount = invDiscounts.fold(0.0, (sum, d) => sum + _toDouble(d['amount']));
-                    final originalTotal = _toDouble(i['total']) + totalDiscount;
+                    final invDiscountAmount = _toDouble(i['discount_amount']);
+                    final origTotal = _toDouble(i['total']) + invDiscountAmount;
+                    final isPaid = _toDouble(i['paid']) > 0 || i['status'] == 'paid';
                     return Card(
                       margin: const EdgeInsets.only(bottom: 8),
                       child: Padding(
@@ -157,12 +167,32 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                           Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                             Text('فاتورة $invMonth/$invYear', style: const TextStyle(fontWeight: FontWeight.bold)),
-                            _chip(i['status']),
+                            Row(mainAxisSize: MainAxisSize.min, children: [
+                              if (!isPaid)
+                                InkWell(
+                                  onTap: () => _showDiscountDialogForInvoice(i),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF0D47A1).withOpacity(0.1),
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(color: const Color(0xFF0D47A1).withOpacity(0.3)),
+                                    ),
+                                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                      const Icon(Icons.discount, size: 14, color: Color(0xFF0D47A1)),
+                                      const SizedBox(width: 2),
+                                      Text(invDiscountAmount > 0 ? 'تعديل الخصم' : 'إضافة خصم', style: const TextStyle(fontSize: 10, color: Color(0xFF0D47A1))),
+                                    ]),
+                                  ),
+                                ),
+                              const SizedBox(width: 6),
+                              _chip(i['status']),
+                            ]),
                           ]),
                           const Divider(),
-                          if (totalDiscount > 0) ...[
-                            _infoRow('المبلغ الأصلي', '\$${originalTotal.toStringAsFixed(2)}'),
-                            _infoRow('الخصم', '-\$${totalDiscount.toStringAsFixed(2)}', valueColor: Colors.green),
+                          if (invDiscountAmount > 0) ...[
+                            _infoRow('المبلغ الأصلي', '\$${origTotal.toStringAsFixed(2)}'),
+                            _infoRow('الخصم', '-\$${invDiscountAmount.toStringAsFixed(2)}', valueColor: Colors.green),
                           ],
                           _infoRow('المبلغ بعد الخصم', '\$${_toDouble(i['total']).toStringAsFixed(2)}', valueColor: const Color(0xFF0D47A1)),
                           _infoRow('المدفوع', '\$${_toDouble(i['paid']).toStringAsFixed(2)}'),

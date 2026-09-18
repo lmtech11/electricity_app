@@ -8,7 +8,7 @@ router.get('/collectors', auth, (req, res) => {
   try {
     const db = getDb();
     const { zone } = req.query;
-    let sql = "SELECT id, name, phone, role, zone, created_at FROM users WHERE role = 'collector'";
+    let sql = "SELECT id, name, phone, role, zone, neighborhood, created_at FROM users WHERE role = 'collector'";
     const params = [];
     if (zone) { sql += ' AND zone = ?'; params.push(zone); }
     res.json(db.all(sql, params));
@@ -75,14 +75,14 @@ router.get('/users', auth, (req, res) => {
 router.post('/users', auth, (req, res) => {
   try {
     const db = getDb();
-    const { name, phone, password, role, zone } = req.body;
+    const { name, phone, password, role, zone, neighborhood } = req.body;
     if (!name || !phone || !password || !role) return res.status(400).json({ error: 'جميع الحقول مطلوبة' });
     let zoneId = null;
     if (zone) {
       const z = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
       if (z) zoneId = z.id;
     }
-    const id = db.insert('INSERT INTO users (name, phone, password, role, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', [name, phone, password, role, zone || null, zoneId]);
+    const id = db.insert('INSERT INTO users (name, phone, password, role, zone, zone_id, neighborhood) VALUES (?, ?, ?, ?, ?, ?, ?)', [name, phone, password, role, zone || null, zoneId, neighborhood || '']);
     res.json({ id, name, phone, role, zone });
   } catch (e) {
     if (e.message && e.message.includes('UNIQUE')) return res.status(400).json({ error: 'رقم الهاتف موجود مسبقاً' });
@@ -94,16 +94,16 @@ router.put('/users/:id', auth, (req, res) => {
   try {
     const db = getDb();
     const { id } = req.params;
-    const { name, phone, password, role, zone } = req.body;
+    const { name, phone, password, role, zone, neighborhood } = req.body;
     let zoneId = null;
     if (zone) {
       const z = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
       if (z) zoneId = z.id;
     }
     if (password) {
-      db.run('UPDATE users SET name = ?, phone = ?, password = ?, role = ?, zone = ?, zone_id = ? WHERE id = ?', [name, phone, password, role, zone || null, zoneId, id]);
+      db.run('UPDATE users SET name = ?, phone = ?, password = ?, role = ?, zone = ?, zone_id = ?, neighborhood = ? WHERE id = ?', [name, phone, password, role, zone || null, zoneId, neighborhood || '', id]);
     } else {
-      db.run('UPDATE users SET name = ?, phone = ?, role = ?, zone = ?, zone_id = ? WHERE id = ?', [name, phone, role, zone || null, zoneId, id]);
+      db.run('UPDATE users SET name = ?, phone = ?, role = ?, zone = ?, zone_id = ?, neighborhood = ? WHERE id = ?', [name, phone, role, zone || null, zoneId, neighborhood || '', id]);
     }
     res.json({ message: 'تم التحديث' });
   } catch (e) {

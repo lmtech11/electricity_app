@@ -75,7 +75,7 @@ class _ZoneSelectionScreenState extends State<ZoneSelectionScreen> {
       textDirection: TextDirection.rtl,
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('مولدات النور - الإدارة'),
+          title: const Text('ادارة المولدات - الإدارة'),
           actions: [
             IconButton(
               icon: const Icon(Icons.logout),

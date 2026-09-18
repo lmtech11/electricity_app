@@ -10,6 +10,7 @@ class AuthService {
   static const _userNameKey = 'user_name';
   static const _userRoleKey = 'user_role';
   static const _userZoneKey = 'user_zone';
+  static const _userNeighborhoodKey = 'user_neighborhood';
 
   static Future<Map<String, dynamic>> login(String phone, String password) async {
     final response = await http.post(
@@ -24,6 +25,7 @@ class AuthService {
       await _storage.write(key: _userNameKey, value: data['user']['name']);
       await _storage.write(key: _userRoleKey, value: data['user']['role']);
       await _storage.write(key: _userZoneKey, value: data['user']['zone'] ?? '');
+      await _storage.write(key: _userNeighborhoodKey, value: data['user']['neighborhood'] ?? '');
       return data;
     }
     throw Exception(jsonDecode(response.body)['error'] ?? 'فشل تسجيل الدخول');
@@ -34,6 +36,7 @@ class AuthService {
   static Future<String?> getUserName() => _storage.read(key: _userNameKey);
   static Future<String?> getUserRole() => _storage.read(key: _userRoleKey);
   static Future<String?> getUserZone() => _storage.read(key: _userZoneKey);
+  static Future<String?> getUserNeighborhood() => _storage.read(key: _userNeighborhoodKey);
 
   static Future<bool> isLoggedIn() async => (await _storage.read(key: _tokenKey)) != null;
 

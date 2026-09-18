@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
@@ -22,12 +23,21 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
   int _filterYear = lebanonNow.year;
   List<dynamic> _collectors = [];
   int? _selectedCollectorId;
+  List<dynamic> _zones = [];
 
   @override
   void initState() {
     super.initState();
     _loadCollectors();
+    _loadZones();
     _load();
+  }
+
+  Future<void> _loadZones() async {
+    try {
+      final data = await ApiService.getZonesSummary();
+      if (mounted) setState(() => _zones = data['zones'] as List<dynamic>? ?? []);
+    } catch (_) {}
   }
 
   Future<void> _loadCollectors() async {
@@ -57,10 +67,218 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
     }
   }
 
+  double _toDouble(dynamic v) => double.tryParse(v?.toString() ?? '') ?? 0.0;
+  int _toInt(dynamic v) => int.tryParse(v?.toString() ?? '') ?? 0;
+
+  void _showDiscountDialog(Map<String, dynamic> invoice) {
+    final amtCtrl = TextEditingController();
+    final reasonCtrl = TextEditingController();
+    final invoiceId = _toInt(invoice['id']);
+    final currentTotal = _toDouble(invoice['total']);
+
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        double discountAmount = 0;
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) => Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              title: Text('إضافة خصم - فاتورة #${invoice['invoice_number'] ?? invoice['id']}'),
+              content: Column(mainAxisSize: MainAxisSize.min, children: [
+                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                  const Text('المبلغ الحالي:'),
+                  Text('\$${currentTotal.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                ]),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: amtCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'مبلغ الخصم بالدولار',
+                    prefixText: '\$ ',
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (v) {
+                    setDialogState(() {
+                      discountAmount = double.tryParse(v) ?? 0;
+                    });
+                  },
+                ),
+                const SizedBox(height: 8),
+                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                  const Text('المبلغ بعد الخصم:'),
+                  Text('\$${(currentTotal - discountAmount).toStringAsFixed(2)}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                      color: discountAmount > 0 ? const Color(0xFF0D47A1) : Colors.black,
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: reasonCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'السبب (اختياري)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ]),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+                ElevatedButton(onPressed: () async {
+                  final amount = double.tryParse(amtCtrl.text);
+                  if (amount == null || amount <= 0) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  if (amount > currentTotal) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الخصم أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  try {
+                    await ApiService.createDiscount({
+                      'invoice_id': invoiceId,
+                      'amount': amount,
+                      'reason': reasonCtrl.text,
+                    });
+                    if (!mounted) return;
+                    Navigator.pop(ctx);
+                    _load();
+                  } catch (e) {
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                  }
+                }, child: const Text('تطبيق')),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showGenerateDialog() {
+    if (_zones.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('لا توجد مناطق متاحة'), backgroundColor: Colors.red));
+      return;
+    }
+    String? selectedZone = _zones.first['name'] as String?;
+    int genMonth = _filterMonth ?? lebanonNow.month;
+    int genYear = _filterYear;
+    bool generating = false;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('توليد الفواتير الشهرية'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: selectedZone,
+                    decoration: const InputDecoration(labelText: 'المنطقة', border: OutlineInputBorder()),
+                    items: _zones.map((z) => DropdownMenuItem(
+                      value: z['name'] as String,
+                      child: Text(z['name'] as String),
+                    )).toList(),
+                    onChanged: (v) => setDialogState(() => selectedZone = v),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(children: [
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        value: genMonth,
+                        decoration: const InputDecoration(labelText: 'الشهر', border: OutlineInputBorder()),
+                        items: List.generate(12, (i) => DropdownMenuItem(value: i + 1, child: Text(_arabicMonth(i + 1)))),
+                        onChanged: (v) => setDialogState(() => genMonth = v ?? genMonth),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: DropdownButtonFormField<int>(
+                        value: genYear,
+                        decoration: const InputDecoration(labelText: 'السنة', border: OutlineInputBorder()),
+                        items: [genYear - 1, genYear, genYear + 1].map((y) => DropdownMenuItem(value: y, child: Text(y.toString()))).toList(),
+                        onChanged: (v) => setDialogState(() => genYear = v ?? genYear),
+                      ),
+                    ),
+                  ]),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: generating ? null : () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: generating ? null : () async {
+                  if (selectedZone == null) return;
+                  setDialogState(() => generating = true);
+                  try {
+                    final result = await ApiService.generateBatchInvoices(selectedZone!, genMonth, genYear);
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    if (!mounted) return;
+                    showDialog(
+                      context: context,
+                      builder: (ctx2) => Directionality(
+                        textDirection: TextDirection.rtl,
+                        child: AlertDialog(
+                          title: const Text('تم التوليد بنجاح'),
+                          content: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                                const Text('تم إنشاء:'),
+                                Text('${result['created']} فاتورة', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                              ]),
+                              const SizedBox(height: 8),
+                              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                                const Text('إجمالي المبلغ:'),
+                                Text('\$${(result['total_amount'] as num).toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF0D47A1))),
+                              ]),
+                            ],
+                          ),
+                          actions: [
+                            ElevatedButton(onPressed: () { Navigator.pop(ctx2); _load(); }, child: const Text('حسناً')),
+                          ],
+                        ),
+                      ),
+                    );
+                  } catch (e) {
+                    if (!ctx.mounted) return;
+                    setDialogState(() => generating = false);
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      content: Text(e.toString().replaceFirst('Exception: ', '')),
+                      backgroundColor: Colors.red,
+                    ));
+                  }
+                },
+                child: generating
+                  ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Text('توليد'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _exportPdf() async {
+    // Arabic-capable font so Arabic text renders (default Helvetica has no Arabic glyphs).
+    final arabicFont = pw.Font.ttf(await rootBundle.load('assets/fonts/Amiri-Regular.ttf'));
+    final arabicBold = pw.Font.ttf(await rootBundle.load('assets/fonts/Amiri-Bold.ttf'));
     final pdf = pw.Document();
-    pdf.addPage(pw.Page(pageFormat: PdfPageFormat.a4, textDirection: pw.TextDirection.rtl, build: (ctx) => pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
-      pw.Text('مولدات النور - الفواتير', style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold)),
+    pdf.addPage(pw.Page(pageFormat: PdfPageFormat.a4, textDirection: pw.TextDirection.rtl, theme: pw.ThemeData.withFont(base: arabicFont, bold: arabicBold), build: (ctx) => pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.start, children: [
+      pw.Text('ادارة المولدات - الفواتير', style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold)),
       pw.SizedBox(height: 16), pw.Text('الشهر: ${_filterMonth ?? 'الكل'}/$_filterYear'), pw.SizedBox(height: 8),
       pw.TableHelper.fromTextArray(headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold),
         headers: ['المشترك', 'الجابي', 'الشهر', 'الإجمالي', 'المدفوع', 'المتبقي', 'الحالة'],
@@ -92,7 +310,14 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: const Text('الفواتير'),
-          actions: [IconButton(icon: const Icon(Icons.download), onPressed: _invoices.isNotEmpty ? _exportPdf : null)],
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.auto_fix_high),
+              tooltip: 'توليد الفواتير',
+              onPressed: _showGenerateDialog,
+            ),
+            IconButton(icon: const Icon(Icons.download), onPressed: _invoices.isNotEmpty ? _exportPdf : null),
+          ],
         ),
         body: _loading
             ? const Center(child: CircularProgressIndicator())
@@ -231,6 +456,8 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
     final total = (inv['total'] as num?)?.toDouble() ?? 0;
     final paid = (inv['paid'] as num?)?.toDouble() ?? 0;
     final remaining = total - paid;
+    final discountAmount = _toDouble(inv['discount_amount']);
+    final isPaid = paid > 0 || status == 'paid';
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
@@ -238,12 +465,34 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
             Expanded(child: Text(inv['subscriber_name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
+            if (!isPaid)
+              InkWell(
+                onTap: () => _showDiscountDialog(inv),
+                child: Container(
+                  margin: const EdgeInsets.only(left: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0D47A1).withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFF0D47A1).withOpacity(0.3)),
+                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    const Icon(Icons.discount, size: 14, color: Color(0xFF0D47A1)),
+                    const SizedBox(width: 2),
+                    Text(discountAmount > 0 ? 'تعديل الخصم' : 'إضافة خصم', style: const TextStyle(fontSize: 10, color: Color(0xFF0D47A1))),
+                  ]),
+                ),
+              ),
             _statusBadge(status),
           ]),
           const SizedBox(height: 6),
           _infoRow('الجابي', inv['collector_name'] ?? ''),
           const SizedBox(height: 2),
           _infoRow('الشهر', '${_arabicMonth(inv['month'])} ${inv['year']}'),
+          if (discountAmount > 0) ...[
+            const SizedBox(height: 2),
+            _infoRow('الخصم', '-\$${discountAmount.toStringAsFixed(2)}', valueColor: Colors.green),
+          ],
           const Divider(height: 12),
           Row(children: [
             _amountCol('الإجمالي', total, Colors.black),
@@ -257,11 +506,14 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
     );
   }
 
-  Widget _infoRow(String label, String value) {
-    return Row(children: [
-      Text('$label: ', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
-      Text(value, style: const TextStyle(fontSize: 12)),
-    ]);
+  Widget _infoRow(String label, String value, {Color? valueColor}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1),
+      child: Row(children: [
+        Text('$label: ', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+        Text(value, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: valueColor)),
+      ]),
+    );
   }
 
   Widget _amountCol(String label, double amount, Color color) {
@@ -282,7 +534,7 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
   }
 
   String _arabicMonth(dynamic m) {
-    const ms = ['', 'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+    const ms = ['', 'كانون الثاني', 'شباط', 'آذار', 'نيسان', 'أيار', 'حزيران', 'تموز', 'آب', 'أيلول', 'تشرين الأول', 'تشرين الثاني', 'كانون الأول'];
     return ms[(m as int?) ?? 0];
   }
 }

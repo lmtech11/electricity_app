@@ -122,6 +122,14 @@ async function initDatabase() {
       parent_debt_id INTEGER REFERENCES debts(id),
       created_at TEXT DEFAULT (datetime('now','localtime'))
     );
+    CREATE TABLE IF NOT EXISTS debt_settlements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      debt_id INTEGER REFERENCES debts(id),
+      subscriber_id INTEGER REFERENCES subscribers(id),
+      amount REAL NOT NULL,
+      settled_at TEXT DEFAULT (datetime('now','+3 hours')),
+      created_at TEXT DEFAULT (datetime('now','localtime'))
+    );
   `);
 
   try { dbModule.run('ALTER TABLE users ADD COLUMN zone TEXT'); } catch(e) {}
@@ -132,6 +140,8 @@ async function initDatabase() {
     );
   `); } catch(e) {}
   try { dbModule.run('ALTER TABLE users ADD COLUMN zone_id INTEGER REFERENCES zones(id)'); } catch(e) {}
+  try { dbModule.run("ALTER TABLE users ADD COLUMN neighborhood TEXT DEFAULT ''"); } catch(e) {}
+  try { dbModule.run("UPDATE users SET neighborhood = '' WHERE neighborhood IS NULL"); } catch(e) {}
   try { dbModule.run('ALTER TABLE subscribers ADD COLUMN zone_id INTEGER REFERENCES zones(id)'); } catch(e) {}
   // Migrate existing zone text values to zone_id (handles NULL and 0 values)
   try {
@@ -314,8 +324,8 @@ async function initDatabase() {
     }
   } catch(e) {}
 
-  const defaultSinglePhase = ['6A','10A','16A','20A','25A','30A','35A','40A','50A'];
-  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×30A','3×40A','3×50A','3×60A','3×80A','3×100A'];
+  const defaultSinglePhase = ['6A','10A','16A','20A','25A','32A','35A','40A','50A'];
+  const defaultThreePhase = ['3×10A','3×16A','3×20A','3×32A','3×40A','3×50A','3×60A','3×80A','3×100A'];
   const defaultAmperes = [...defaultSinglePhase, ...defaultThreePhase];
   for (const zone of ['الباروك', 'بيصور']) {
     for (const ampere of defaultAmperes) {

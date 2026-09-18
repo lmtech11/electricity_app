@@ -36,6 +36,11 @@ router.get('/stats', auth, (req, res) => {
 
     const openDebt = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE settled = 0").total;
 
+    const mq = ('0' + queryMonth).slice(-2);
+    const pq = ('0' + prevMonth).slice(-2);
+    const monthDebtIncome = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE strftime('%m', settled_at) = ? AND strftime('%Y', settled_at) = ?", [mq, String(queryYear)]).total;
+    const lastMonthDebtIncome = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE strftime('%m', settled_at) = ? AND strftime('%Y', settled_at) = ?", [pq, String(prevYear)]).total;
+
     const zoneStats = db.all(
       `SELECT s.zone, COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total
       FROM invoices i
@@ -65,9 +70,10 @@ router.get('/stats', auth, (req, res) => {
 
     res.json({
       activeSubscribers, collectorCount,
-      monthCollected: monthCollection.collected,
+      monthCollected: monthCollection.collected + monthDebtIncome,
       monthTotal: monthCollection.total,
-      lastMonthCollected: lastMonthCollection.collected,
+      lastMonthCollected: lastMonthCollection.collected + lastMonthDebtIncome,
+      settledDebtIncome: monthDebtIncome,
       openDebt, zoneStats, collectorStats, recentInvoices
     });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }

@@ -52,9 +52,9 @@ class _LoginScreenState extends State<LoginScreen> {
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                const Icon(Icons.electrical_services, size: 80, color: Color(0xFF1B5E20)),
+                const Icon(Icons.electrical_services, size: 80, color: Color(0xFF0D47A1)),
                 const SizedBox(height: 16),
-                const Text('مولدات النور', style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: Color(0xFF1B5E20))),
+                const Text('ادارة المولدات', style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
                 const SizedBox(height: 8),
                 const Text('تطبيق الجابي', style: TextStyle(fontSize: 16, color: Colors.grey)),
                 const SizedBox(height: 48),
@@ -75,7 +75,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 SizedBox(
                   width: double.infinity, height: 48,
                   child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF1B5E20), foregroundColor: Colors.white),
+                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white),
                     onPressed: _loading ? null : _login,
                     child: _loading ? const CircularProgressIndicator(color: Colors.white) : const Text('دخول', style: TextStyle(fontSize: 18)),
                   ),

@@ -8,6 +8,10 @@ import 'zone_invoices.dart';
 import 'zone_debts.dart';
 import 'zone_settings.dart';
 import 'zone_expenses.dart';
+import 'zone_annual_subscribers.dart';
+import 'zone_summary.dart';
+import 'zone_balance.dart';
+import 'zone_annual_record.dart';
 
 class ZoneDashboardScreen extends StatefulWidget {
   final String zoneName;
@@ -28,6 +32,10 @@ class _ZoneDashboardScreenState extends State<ZoneDashboardScreen> {
     _NavItem('الفواتير', Icons.receipt),
     _NavItem('الديون', Icons.warning),
     _NavItem('المصاريف', Icons.build),
+    _NavItem('الاشتراكات السنوية', Icons.calendar_today),
+    _NavItem('ملخص', Icons.summarize),
+    _NavItem('الخلاصة', Icons.balance),
+    _NavItem('سجل سنوي', Icons.date_range),
     _NavItem('الإعدادات', Icons.settings),
   ];
 
@@ -43,6 +51,10 @@ class _ZoneDashboardScreenState extends State<ZoneDashboardScreen> {
       ZoneInvoices(zoneName: widget.zoneName),
       ZoneDebts(zoneName: widget.zoneName),
       ZoneExpenses(zoneName: widget.zoneName),
+      ZoneAnnualSubscribers(zoneName: widget.zoneName),
+      ZoneSummary(zoneName: widget.zoneName),
+      ZoneBalance(zoneName: widget.zoneName),
+      ZoneAnnualRecord(zoneName: widget.zoneName),
       ZoneSettings(zoneName: widget.zoneName),
     ];
   }
@@ -64,63 +76,88 @@ class _ZoneDashboardScreenState extends State<ZoneDashboardScreen> {
       child: Scaffold(
         body: Row(
           children: [
-            Theme(
-              data: ThemeData(
-                navigationRailTheme: NavigationRailThemeData(
-                  backgroundColor: const Color(0xFF0D47A1),
-                  indicatorColor: Colors.white24,
-                ),
-              ),
-              child: NavigationRail(
-                selectedIndex: _currentIndex,
-                onDestinationSelected: (i) => setState(() => _currentIndex = i),
-                labelType: NavigationRailLabelType.all,
-                leading: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Column(
-                    children: [
-                      const Icon(
-                        Icons.electrical_services,
-                        size: 36,
-                        color: Colors.white,
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        widget.zoneName,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
+            Container(
+              width: 130,
+              color: const Color(0xFF0D47A1),
+              child: Column(
+                children: [
+                  const SizedBox(height: 20),
+                  const Text(
+                    'ادارة المولدات',
+                    style: TextStyle(color: Colors.white, fontSize: 11),
+                    textAlign: TextAlign.center,
                   ),
-                ),
-                destinations: _navItems
-                    .map(
-                      (e) => NavigationRailDestination(
-                        icon: Icon(e.icon, color: Colors.white70),
-                        selectedIcon: Icon(e.icon, color: Colors.white),
-                        label: Text(
-                          e.label,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: _currentIndex == _navItems.indexOf(e)
-                                ? Colors.white
-                                : Colors.white70,
+                  const SizedBox(height: 20),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Column(
+                              children: [
+                                const Icon(
+                                  Icons.electrical_services,
+                                  size: 36,
+                                  color: Colors.white,
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  widget.zoneName,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                  ),
+                                  textAlign: TextAlign.center,
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
+                          const Divider(color: Colors.white30, thickness: 1),
+                          ..._navItems.asMap().entries.map((entry) {
+                            final index = entry.key;
+                            final e = entry.value;
+                            final isSelected = index == _currentIndex;
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              child: InkWell(
+                                onTap: () {
+                                  print('Nav tapped: ${e.label}');
+                                  setState(() => _currentIndex = index);
+                                },
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(e.icon, color: isSelected ? Colors.white : Colors.white70),
+                                    const SizedBox(height: 4),
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                                      child: Text(
+                                        e.label,
+                                        style: TextStyle(fontSize: 11, color: isSelected ? Colors.white : Colors.white70),
+                                        textAlign: TextAlign.center,
+                                        softWrap: true,
+                                        maxLines: 2,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ],
                       ),
-                    )
-                    .toList(),
-                trailing: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: IconButton(
-                    icon: const Icon(Icons.arrow_back, color: Colors.white70),
-                    onPressed: () => context.pop(),
-                    tooltip: 'رجوع للمناطق',
+                    ),
                   ),
-                ),
+                  Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: IconButton(
+                      icon: const Icon(Icons.arrow_back, color: Colors.white70),
+                      onPressed: () => context.pop(),
+                      tooltip: 'رجوع للمناطق',
+                    ),
+                  ),
+                ],
               ),
             ),
             const VerticalDivider(width: 1),

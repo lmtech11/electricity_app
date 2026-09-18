@@ -16,13 +16,28 @@ void main() {
   });
 }
 
-class MyApp extends StatelessWidget {
+class MyApp extends StatefulWidget {
   const MyApp({super.key});
+
+  @override
+  State<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> {
+  late Future<bool> _authCheckFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _authCheckFuture = Future.delayed(const Duration(milliseconds: 500), () async {
+      return true;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp.router(
-      title: 'مولدات النور - الإدارة',
+      title: 'ادارة المولدات - الإدارة',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         primarySwatch: Colors.blue,
