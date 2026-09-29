@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
 import '../services/api_service.dart';
 import '../services/receipt_pdf.dart';
+import '../utils/special_invoice_counters.dart';
 import '../widgets/month_year_filter.dart';
 
 class ZoneInvoices extends StatefulWidget {
@@ -831,6 +832,7 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     final kwhCtl = TextEditingController();
     final notesCtl = TextEditingController();
     dynamic selected;
+    String? counterHint;
     var month = lebanonNow.month;
     var year = lebanonNow.year;
     var paid = false;
@@ -839,7 +841,33 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
       context: context,
       barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => Directionality(
+        builder: (ctx, setD) {
+        // Fills the counter boxes from the subscriber's own page, so the admin is not retyping a
+        // reading the collector has already taken. When the meter has been read for the chosen
+        // month both counters come from that reading; otherwise the old counter is where the meter
+        // last stood and the new one is left for the admin to type.
+        Future<void> fillCounters(dynamic subscriber) async {
+          var readings = <dynamic>[];
+          try {
+            readings = await ApiService.getSubscriberReadings(_toInt(subscriber['id']));
+          } catch (_) {
+            // The subscriber row alone is still enough for the old counter.
+          }
+          if (!ctx.mounted) return;
+          final period = SpecialInvoiceCounters.readingForPeriod(readings, month, year);
+          if (period != null) {
+            oldCtl.text = SpecialInvoiceCounters.counterText(period['old_reading']);
+            newCtl.text = SpecialInvoiceCounters.counterText(period['new_reading']);
+            counterHint = 'تم أخذ قراءة هذا المشترك في ${_arabicMonth(month)} $year — القراءات من صفحة المشتركون';
+          } else {
+            oldCtl.text = SpecialInvoiceCounters.counterText(SpecialInvoiceCounters.counterBefore(subscriber, readings));
+            newCtl.clear();
+            counterHint = 'لا توجد قراءة لـ ${_arabicMonth(month)} $year — اكتب العداد الجديد';
+          }
+          setD(() {});
+        }
+
+        return Directionality(
           textDirection: TextDirection.rtl,
           child: AlertDialog(
             title: const Row(children: [
@@ -879,11 +907,10 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                         selected: active,
                         title: Text(s['name'] ?? '', style: const TextStyle(fontSize: 13)),
                         subtitle: Text('${s['meter_number'] ?? ''}  ${s['ampere'] ?? ''}', style: const TextStyle(fontSize: 11)),
-                        onTap: () => setD(() {
-                          selected = s;
-                          final last = (s['last_reading'] ?? s['old_reading'])?.toString();
-                          oldCtl.text = last != null ? _toDouble(last).toStringAsFixed(0) : '0';
-                        }),
+                        onTap: () {
+                          setD(() => selected = s);
+                          fillCounters(s);
+                        },
                       );
                     },
                   ),
@@ -898,14 +925,20 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                     value: month,
                     decoration: const InputDecoration(labelText: 'الشهر', border: OutlineInputBorder()),
                     items: List.generate(12, (i) => DropdownMenuItem(value: i + 1, child: Text(_arabicMonth(i + 1)))),
-                    onChanged: (v) => setD(() => month = v ?? month),
+                    onChanged: (v) {
+                      setD(() => month = v ?? month);
+                      if (selected != null) fillCounters(selected);
+                    },
                   )),
                   const SizedBox(width: 8),
                   Expanded(child: DropdownButtonFormField<int>(
                     value: year,
                     decoration: const InputDecoration(labelText: 'السنة', border: OutlineInputBorder()),
                     items: List.generate(4, (i) => DropdownMenuItem(value: lebanonNow.year - 1 + i, child: Text('${lebanonNow.year - 1 + i}'))),
-                    onChanged: (v) => setD(() => year = v ?? year),
+                    onChanged: (v) {
+                      setD(() => year = v ?? year);
+                      if (selected != null) fillCounters(selected);
+                    },
                   )),
                 ]),
                 const SizedBox(height: 10),
@@ -923,6 +956,14 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                     onChanged: (_) => setD(() {}),
                   )),
                 ]),
+                if (selected != null && counterHint != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: Text(counterHint!, style: const TextStyle(fontSize: 11, color: Colors.blueGrey)),
+                    ),
+                  ),
                 const SizedBox(height: 10),
                 Row(children: [
                   Expanded(child: TextField(
@@ -967,7 +1008,8 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
               ),
             ],
           ),
-        ),
+        );
+        },
       ),
     );
 
@@ -1026,4 +1068,7 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     const ms = ['', 'كانون الثاني', 'شباط', 'آذار', 'نيسان', 'أيار', 'حزيران', 'تموز', 'آب', 'أيلول', 'تشرين الأول', 'تشرين الثاني', 'كانون الأول'];
     return ms[(m as int?) ?? 0];
   }
+
+  /// A meter counter as typed: whole numbers without a decimal tail, fractions kept as they are.
+  String counterText(dynamic value) => SpecialInvoiceCounters.counterText(value);
 }

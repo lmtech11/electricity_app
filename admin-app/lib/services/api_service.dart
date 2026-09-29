@@ -463,6 +463,14 @@ class ApiService {
     return await _get('${ApiConfig.invoicesUrl}/special/list', params: p.isNotEmpty ? p : null);
   }
 
+  /// Every reading ever taken for a subscriber, newest first. Used to fill the counter boxes of
+  /// the "فاتورة خاصة" form from the subscriber's own page, so the admin does not retype a
+  /// reading the collector has already taken.
+  static Future<List<dynamic>> getSubscriberReadings(int subscriberId) async {
+    final rows = await _get('${ApiConfig.readingsUrl}/subscriber/$subscriberId');
+    return (rows as List).cast<dynamic>();
+  }
+
   static Future<void> markInvoicePrinted(int invoiceId) async {
     await _post('${ApiConfig.invoicesUrl}/$invoiceId/mark-printed');
   }
