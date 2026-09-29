@@ -1,17 +1,19 @@
 // Tests for the annual-report income figures shown on the ملخص and الخلاصة screens.
 //
-// Settling an old debt in a month does not make that month income. When the settlement was added to
-// income it inflated إجمالي الدخل, and because net is income minus expenses it also quietly
-// shrank المصاريف by the same amount. Now the settlement is excluded from the totals: income reads
-// as what was actually earned in the month, and net is the full expenses. The settlement is still
-// reported on its own as debt_settlement_income and the debts stay settled.
+// Settling a debt IS income for the zone in the month it is settled. That is the intended rule and
+// it is what the totals are built on, so it is pinned here: a settlement raises إجمالي الدخل by
+// its amount, and الصافي (income minus expenses) moves with it.
+//
+// The 4,946.19 of Baissour settlements that made a September figure wrong was removed from the
+// data, not from the logic. The rule below is unchanged by that, which is exactly what this suite
+// is here to prove.
 const assert = require('node:assert');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
-const TMP_DB = path.join(os.tmpdir(), `electricity_summary_income_test_${process.pid}.db`);
+const TMP_DB = path.join(os.tmpdir(), `electricity_debt_income_test_${process.pid}.db`);
 process.env.ELECTRICITY_DB = TMP_DB;
 
 const express = require('express');
@@ -27,6 +29,9 @@ let server;
 let adminToken;
 
 const ZONE = 'test-zone';
+const M = 9;
+const Y = 2026;
+const mq = String(M).padStart(2, '0');
 const TABLES = [
   'receipt_payments', 'collector_settlements', 'collector_balances', 'client_operations',
   'reading_corrections', 'discounts', 'invoices', 'debts', 'debt_settlements', 'annual_entries',
@@ -35,11 +40,11 @@ const TABLES = [
   'subscribers', 'pricing', 'users', 'zones',
 ];
 
-function request(method, urlPath, token) {
+function request(urlPath, token) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: '127.0.0.1', port: server.address().port, path: urlPath, method, agent: false,
+        host: '127.0.0.1', port: server.address().port, path: urlPath, method: 'GET', agent: false,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token || adminToken}` },
       },
       res => {
@@ -53,29 +58,22 @@ function request(method, urlPath, token) {
   });
 }
 
-const M = 9;
-const Y = 2026;
-const mq = String(M).padStart(2, '0');
-
 function seed() {
   const db = getDb();
   for (const t of TABLES) { try { db.run(`DELETE FROM ${t}`); } catch (e) { /* absent */ } }
   db.run("INSERT INTO zones (id, name) VALUES (1, ?)", [ZONE]);
   db.run("INSERT INTO users (id, name, phone, role, password) VALUES (1, 'Admin', '0000', 'admin', 'x')");
-  db.run("INSERT INTO users (id, name, phone, role, password) VALUES (2, 'Col', '1111', 'collector', 'x')");
   db.run("INSERT INTO subscribers (id, name, zone, zone_id, ampere, is_active) VALUES (1, 'Sub', ?, 1, '10A', 1)", [ZONE]);
 }
 
 const monthAt = async (m) => {
-  const res = await request('GET', `/annual-report/${encodeURIComponent(ZONE)}/${Y}?month=${m}`);
+  const res = await request(`/annual-report/${encodeURIComponent(ZONE)}/${Y}?month=${m}`);
   assert.strictEqual(res.status, 200, 'annual report responds');
   return res.body.months.find(x => x.month === m);
 };
 const month = () => monthAt(M);
+const totals = async () => (await request(`/annual-report/${encodeURIComponent(ZONE)}/${Y}`)).body.totals;
 
-const totals = async () => (await request('GET', `/annual-report/${encodeURIComponent(ZONE)}/${Y}`)).body.totals;
-
-/** Records a general expense, which needs a category row. */
 function addGeneralExpense(amount, date) {
   const db = getDb();
   let cat = db.get('SELECT id FROM general_expense_categories LIMIT 1');
@@ -83,7 +81,7 @@ function addGeneralExpense(amount, date) {
   return db.insert('INSERT INTO general_expenses (zone_id, category_id, amount, date) VALUES (1, ?, ?, ?)', [cat.id, amount, date]);
 }
 
-/** Settles a debt dated in an earlier month, which is what inflated the month it was settled. */
+/** Settles an old debt, which is real income for the zone in the month it happens. */
 function settleOldDebt(debtId, amount, settledAt) {
   const db = getDb();
   db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debtId]);
@@ -111,20 +109,19 @@ const teardown = () => {
 
 // ---------------------------------------------------------------------------
 
-testCase('a month that settled an old debt reports no income', async () => {
+testCase('settling a debt is income for the month it is settled', async () => {
   seed();
   const debtId = getDb().insert(
     `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (1, 4946.19, 0, 3, 2026)`);
-  // The exact shape that produced the wrong figure: 66 settlements totalling 4946.19 in one month.
-  for (let i = 0; i < 66; i++) settleOldDebt(debtId, 4946.19 / 66, `${Y}-${mq}-27 12:00:00`);
+  settleOldDebt(debtId, 4946.19, `${Y}-${mq}-27 12:00:00`);
 
   const m = await month();
-  assert.strictEqual(m.total_income, 0, 'إجمالي الدخل must be 0, not the settled debt');
-  assert.strictEqual(m.invoice_income, 0);
-  assert.ok(Math.abs(m.debt_settlement_income - 4946.19) < 0.01, 'the settlement is still reported on its own');
+  assert.strictEqual(m.debt_settlement_income, 4946.19, 'the settlement is reported');
+  assert.strictEqual(m.total_income, 4946.19, 'إجمالي الدخل includes it - that is the rule');
+  assert.ok(Math.abs(m.net - 4946.19) < 0.01, 'الصافي moves with it');
 });
 
-testCase('the net is the full expenses, not the expenses minus the settled debt', async () => {
+testCase('the net is income minus expenses, settlements included', async () => {
   seed();
   addGeneralExpense(94723.22, `${Y}-${mq}-10`);
   const debtId = getDb().insert(
@@ -132,22 +129,37 @@ testCase('the net is the full expenses, not the expenses minus the settled debt'
   settleOldDebt(debtId, 4946.19, `${Y}-${mq}-27 12:00:00`);
 
   const m = await month();
-  assert.strictEqual(m.total_income, 0);
-  assert.ok(Math.abs(m.total_expenses - 94723.22) < 0.01, 'expenses are untouched');
-  assert.ok(Math.abs(m.net - -94723.22) < 0.01, 'الصافي is the whole expense, nothing deducted');
-  assert.notStrictEqual(Math.round(m.net), -89777.03, 'must not be the expenses reduced by 4946.19');
+  assert.strictEqual(m.total_income, 4946.19);
+  assert.ok(Math.abs(m.total_expenses - 94723.22) < 0.01);
+  assert.ok(Math.abs(m.net - (4946.19 - 94723.22)) < 0.01, 'net is exactly income - expenses');
 });
 
-testCase('a zone that never settled a debt behaves identically', async () => {
+testCase('a month with no settlement reports no income', async () => {
   seed();
   addGeneralExpense(94723.22, `${Y}-${mq}-10`);
   const m = await month();
-  assert.strictEqual(m.total_income, 0);
-  assert.ok(Math.abs(m.net - -94723.22) < 0.01,
-    'with or without a settlement, the net is the same full expense');
+  assert.strictEqual(m.total_income, 0, 'nothing earned, nothing settled');
+  assert.ok(Math.abs(m.net - -94723.22) < 0.01, 'the net is simply the expenses');
 });
 
-testCase('invoice money really collected in the month is still income', async () => {
+testCase('with the settlement records removed the totals fall to zero on their own', async () => {
+  seed();
+  addGeneralExpense(94723.22, `${Y}-${mq}-10`);
+  // The debts stay settled; only the money records are gone, which is how the 4,946.19 was
+  // taken out for now. Nothing about the calculation changed to achieve it.
+  const debtId = getDb().insert(
+    `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (1, 4946.19, 1, 3, 2026)`);
+
+  const m = await month();
+  assert.strictEqual(m.debt_settlement_income, 0, 'no settlement rows, no figure');
+  assert.strictEqual(m.total_income, 0);
+  assert.ok(Math.abs(m.net - -94723.22) < 0.01, 'the net is the full expenses');
+
+  const open = getDb().get('SELECT settled FROM debts WHERE id = ?', [debtId]);
+  assert.strictEqual(open.settled, 1, 'the debt is still closed, so the open-debt total is untouched');
+});
+
+testCase('invoice money collected in the month is income', async () => {
   seed();
   addGeneralExpense(2000, `${Y}-${mq}-10`);
   const db = getDb();
@@ -159,22 +171,24 @@ testCase('invoice money really collected in the month is still income', async ()
     [readingId]);
 
   const m = await month();
-  assert.strictEqual(m.total_income, 3000, 'this month invoice money is income');
+  assert.strictEqual(m.total_income, 3000);
   assert.ok(Math.abs(m.net - 1000) < 0.01, 'net is income minus expenses');
 });
 
-testCase('a settlement in a later month does not touch an earlier month either', async () => {
+testCase('a settlement lands in the month it was made, not the month the debt came from', async () => {
   seed();
   addGeneralExpense(5000, `${Y}-08-10`);
+  addGeneralExpense(7000, `${Y}-${mq}-10`);
   const debtId = getDb().insert(
     `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (1, 300, 0, 5, 2026)`);
   settleOldDebt(debtId, 300, `${Y}-${mq}-27 12:00:00`);
 
-  const m = await monthAt(8);
-  assert.strictEqual(m.total_income, 0, 'August earned nothing and settled nothing');
-  assert.ok(Math.abs(m.net - -5000) < 0.01, 'August net is its full expenses');
+  const august = await monthAt(8);
+  assert.strictEqual(august.total_income, 0, 'August had no settlement of its own');
+  assert.ok(Math.abs(august.net - -5000) < 0.01);
+
   const sept = await month();
-  assert.strictEqual(sept.total_income, 0, 'and the settling month is unaffected too');
+  assert.strictEqual(sept.total_income, 300, 'the settlement is counted in September');
 });
 
 testCase('the year totals use the same rule as the months', async () => {
@@ -186,34 +200,33 @@ testCase('the year totals use the same rule as the months', async () => {
   settleOldDebt(debtId, 4946.19, `${Y}-${mq}-27 12:00:00`);
 
   const t = await totals();
-  assert.strictEqual(t.total_income, 0, 'the year income is 0 too');
+  assert.strictEqual(t.total_income, 4946.19, 'the year includes the settlement too');
   assert.ok(Math.abs(t.total_expenses - 3000) < 0.01);
-  assert.ok(Math.abs(t.net_profit - -3000) < 0.01, 'the year net is the full expenses');
+  assert.ok(Math.abs(t.net_profit - (4946.19 - 3000)) < 0.01);
 });
 
-testCase('manual income is still counted', async () => {
+testCase('manual income is income too', async () => {
   seed();
   addGeneralExpense(100, `${Y}-${mq}-10`);
   getDb().insert(
     `INSERT INTO annual_entries (zone_id, kind, amount, month, year) VALUES (1, 'income', 750, ?, ?)`, [M, Y]);
 
   const m = await month();
-  assert.strictEqual(m.total_income, 750, 'a manual income entry is real income');
+  assert.strictEqual(m.total_income, 750);
   assert.ok(Math.abs(m.net - 650) < 0.01);
 });
 
-testCase('the month detail no longer carries the settlement as an income line', async () => {
+testCase('the month detail still carries the settlement line the screens read', async () => {
   seed();
   const debtId = getDb().insert(
-    `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (1, 4946.19, 0, 3, 2026)`);
-  settleOldDebt(debtId, 4946.19, `${Y}-${mq}-27 12:00:00`);
+    `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (1, 900, 0, 3, 2026)`);
+  settleOldDebt(debtId, 900, `${Y}-${mq}-27 12:00:00`);
 
-  const res = await request('GET', `/annual-report/${encodeURIComponent(ZONE)}/${Y}?month=${M}`);
+  const res = await request(`/annual-report/${encodeURIComponent(ZONE)}/${Y}?month=${M}`);
   const detail = res.body.month_detail;
   assert.ok(detail, 'month detail is returned');
-  assert.strictEqual(detail.total_income, 0, 'the detail agrees with the month row');
-  assert.ok(Math.abs(detail.debt_settlement_income - 4946.19) < 0.01,
-    'it is still available as a separate informational figure, not folded into income');
+  assert.strictEqual(detail.debt_settlement_income, 900, 'the تسوية ديون row has a value to show');
+  assert.strictEqual(detail.total_income, 900);
 });
 
 async function main() {

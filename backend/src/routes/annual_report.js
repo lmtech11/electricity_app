@@ -84,12 +84,7 @@ router.get('/:zone/:year', auth, (req, res) => {
         [zoneId, m, year]
       );
 
-      // Settling an old debt is not income for the month it happened in: the collector is closing
-      // a balance from a previous period, not collecting this month's usage. Folding it in here
-      // made إجمالي الدخل read as if the zone had earned it, and because net is income minus
-      // expenses it also quietly reduced the expenses by the same amount. Debt income stays
-      // reported on its own as debt_settlement_income and the debts stay settled either way.
-      const income = invoiceIncome.total + annualIncome.total + manualIncome.total;
+      const income = invoiceIncome.total + annualIncome.total + debtIncome.total + manualIncome.total;
       const expenses = fuelExpense.total + oilExpense.total + generalExpense.total + maintenanceExpense.total + manualExpense.total;
       totalIncome += income;
       totalExpenses += expenses;
