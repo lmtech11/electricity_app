@@ -51,7 +51,7 @@ class _LoginScreenState extends State<LoginScreen> {
               const SizedBox(height: 8),
               const Text('لوحة الإدارة', style: TextStyle(fontSize: 16, color: Colors.grey)),
               const SizedBox(height: 48),
-              TextField(controller: _phoneController, decoration: const InputDecoration(labelText: 'رقم الهاتف', prefixIcon: Icon(Icons.phone), border: OutlineInputBorder()), keyboardType: TextInputType.phone, textDirection: TextDirection.rtl),
+              TextField(controller: _phoneController, decoration: const InputDecoration(labelText: 'رقم الهاتف', prefixIcon: Icon(Icons.phone), border: OutlineInputBorder()), keyboardType: TextInputType.phone, textDirection: TextDirection.ltr, textAlign: TextAlign.left),
               const SizedBox(height: 16),
               TextField(controller: _passwordController, decoration: const InputDecoration(labelText: 'كلمة المرور', prefixIcon: Icon(Icons.lock), border: OutlineInputBorder()), obscureText: true, textDirection: TextDirection.rtl),
               const SizedBox(height: 24),

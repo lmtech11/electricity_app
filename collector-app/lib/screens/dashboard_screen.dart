@@ -1,10 +1,14 @@
 import 'package:flutter/material.dart';
 import '../services/auth_service.dart';
 import '../services/api_service.dart';
+import '../services/sync_service.dart';
 import '../models/subscriber.dart';
+import '../utils/billing_period.dart';
+import '../utils/bidi.dart';
 import 'reading_screen.dart';
 import 'collect_screen.dart';
 import 'collection_view.dart';
+import 'annual_subscriptions_view.dart';
 import 'settings_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -25,6 +29,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _totalCount = 0;
   int _tabIndex = 0;
   final _collectionKey = GlobalKey<CollectionViewState>();
+  final _annualKey = GlobalKey<AnnualSubscriptionsViewState>();
+  final _searchController = TextEditingController();
+  String _searchQuery = '';
+  bool? _readFilter;
+  bool _fromCache = false;
+  DateTime? _cachedAt;
+
+  void _onSyncChanged() {
+    if (!mounted) return;
+    setState(() {});
+    // A completed drain means the server state changed: pull a fresh snapshot.
+    if (!SyncService.instance.hasPending && !SyncService.instance.isSyncing) {
+      _loadData();
+    }
+  }
 
   List<String> get _letters {
     final s = <String>{};
@@ -41,11 +60,26 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return _subscribers.where((s) => s.neighborhoodLetter == sel).toList();
   }
 
+  List<Subscriber> get _filtered {
+    var result = _visible;
+    if (_readFilter != null) {
+      result = result.where((s) => _isRead(s) == _readFilter).toList();
+    }
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return result;
+    return result.where((s) {
+      return s.name.toLowerCase().contains(q) ||
+          s.meterNumber.toLowerCase().contains(q) ||
+          s.neighborhood.toLowerCase().contains(q) ||
+          (s.zone ?? '').toLowerCase().contains(q);
+    }).toList();
+  }
+
   bool _isRead(Subscriber s) {
     if (s.lastReading != null) {
-      final now = DateTime.now();
+      final bp = BillingPeriod.forReading();
       final r = s.lastReading!;
-      return r['month'] == now.month && r['year'] == now.year;
+      return r['month'] == bp.month && r['year'] == bp.year;
     }
     return false;
   }
@@ -53,18 +87,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
+    SyncService.instance.addListener(_onSyncChanged);
     _loadData();
+  }
+
+  @override
+  void dispose() {
+    SyncService.instance.removeListener(_onSyncChanged);
+    _searchController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadData() async {
     _userName = (await AuthService.getUserName()) ?? '';
     _userZone = (await AuthService.getUserZone()) ?? '';
     _userNeighborhood = (await AuthService.getUserNeighborhood()) ?? '';
+    _annualKey.currentState?.load();
     try {
-      final data = await ApiService.getZoneSubscribers(_userZone);
+      // Serves the on-device snapshot when offline and refreshes it when online.
+      final res = await ApiService.getZoneSubscribersCached(_userZone);
       if (!mounted) return;
       setState(() {
-        _subscribers = data.map((e) => Subscriber.fromJson(e)).toList();
+        _subscribers = res.data.map((e) => Subscriber.fromJson(e)).toList();
+        _fromCache = res.fromCache;
+        _cachedAt = res.cachedAt;
         if (_selectedNeighborhood != null && !_letters.contains(_selectedNeighborhood)) {
           _selectedNeighborhood = null;
         }
@@ -73,6 +119,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _readCount = visible.where(_isRead).length;
         _loading = false;
       });
+      if (res.fromCache && res.data.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('لا يوجد اتصال ولا بيانات محفوظة على الجهاز'),
+          backgroundColor: Colors.red,
+        ));
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -81,6 +133,37 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Future<void> _logout() async {
+    // Never destroy field data: block sign-out while readings/payments are still unsent.
+    final pending = SyncService.instance.pendingCount;
+    if (pending > 0) {
+      final leave = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('عمليات لم تُرسل'),
+          content: Text(
+            'يوجد $pending عملية محفوظة على الجهاز ولم تصل إلى الإدارة بعد.\n'
+            'سيتم حذفها نهائياً عند تسجيل الخروج.',
+            style: const TextStyle(height: 1.5),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+              child: const Text('تسجيل الخروج وحذف العمليات'),
+            ),
+          ],
+        ),
+      );
+      if (leave != true) return;
+      // One last attempt so the data is not thrown away while a connection exists.
+      await SyncService.instance.syncNow();
+    }
+
+    await SyncService.instance.logoutCleanup();
     await AuthService.logout();
     if (!mounted) return;
     Navigator.pushReplacementNamed(context, '/');
@@ -90,6 +173,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     setState(() => _tabIndex = i);
     if (i == 1) {
       _collectionKey.currentState?.load();
+    } else if (i == 2) {
+      _annualKey.currentState?.load();
     }
   }
 
@@ -110,51 +195,212 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ),
         body: _loading
             ? const Center(child: CircularProgressIndicator())
-            : IndexedStack(
-                index: _tabIndex,
-                children: [
-                  _readingsBody(),
-                  CollectionView(key: _collectionKey, zone: _userZone, neighborhood: _userNeighborhood),
-                ],
-              ),
+            : Column(children: [
+                _buildSyncBar(),
+                Expanded(
+                  child: IndexedStack(
+                    index: _tabIndex,
+                    children: [
+                      _readingsBody(),
+                      CollectionView(key: _collectionKey, zone: _userZone, neighborhood: _userNeighborhood),
+                      AnnualSubscriptionsView(key: _annualKey, zone: _userZone, neighborhood: _userNeighborhood),
+                    ],
+                  ),
+                ),
+              ]),
         bottomNavigationBar: NavigationBar(
           selectedIndex: _tabIndex,
           onDestinationSelected: _onTabChanged,
           destinations: const [
             NavigationDestination(icon: Icon(Icons.bolt), label: 'القراءات'),
             NavigationDestination(icon: Icon(Icons.monetization_on), label: 'الجباية'),
+            NavigationDestination(icon: Icon(Icons.event_repeat), label: 'السنوية'),
           ],
         ),
       ),
     );
   }
 
+  /// Offline / sync status strip. Always visible so the collector knows whether the data on
+  /// screen is live and how many records are still waiting to reach the admin.
+  Widget _buildSyncBar() {
+    final sync = SyncService.instance;
+    final pending = sync.pendingCount;
+    final offline = !sync.isOnline;
+
+    if (!offline && pending == 0 && !_fromCache) return const SizedBox.shrink();
+
+    final Color bg;
+    final Color fg;
+    final IconData icon;
+    final String label;
+
+    if (offline) {
+      bg = const Color(0xFFE65100).withOpacity(0.12);
+      fg = const Color(0xFFE65100);
+      icon = Icons.cloud_off;
+      final at = _cachedAt ?? sync.lastSyncAt;
+      label = pending > 0
+          ? 'وضع عدم الاتصال - $pending عملية بانتظار الإرسال${at != null ? ' - آخر تحديث ${_ago(at)}' : ''}'
+          : 'وضع عدم الاتصال - عرض بيانات محفوظة${at != null ? ' (${_ago(at)})' : ''}';
+    } else if (pending > 0) {
+      bg = Colors.orange.withOpacity(0.12);
+      fg = Colors.orange.shade800;
+      icon = Icons.cloud_upload;
+      label = '$pending عملية بانتظار الإرسال';
+    } else {
+      bg = Colors.blueGrey.withOpacity(0.10);
+      fg = Colors.blueGrey.shade700;
+      icon = Icons.cloud_done;
+      label = 'وضع عدم الاتصال - بيانات محفوظة';
+    }
+
+    return Container(
+      width: double.infinity,
+      color: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      child: Row(children: [
+        Icon(icon, size: 16, color: fg),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 11.5, color: fg, fontWeight: FontWeight.bold),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (sync.isSyncing)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 6),
+            child: SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2)),
+          )
+        else
+          TextButton.icon(
+            onPressed: () async {
+              await SyncService.instance.syncNow();
+              if (!mounted) return;
+              _loadData();
+            },
+            icon: const Icon(Icons.sync, size: 15),
+            label: const Text('إرسال', style: TextStyle(fontSize: 11.5)),
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              foregroundColor: fg,
+            ),
+          ),
+      ]),
+    );
+  }
+
+  static String _ago(DateTime t) {
+    final d = DateTime.now().difference(t);
+    if (d.inMinutes < 1) return 'الآن';
+    if (d.inMinutes < 60) return 'قبل ${d.inMinutes} دقيقة';
+    if (d.inHours < 24) return 'قبل ${d.inHours} ساعة';
+    return 'قبل ${d.inDays} يوم';
+  }
+
   Widget _readingsBody() {
     final visible = _visible;
-    final unread = visible.where((s) => !_isRead(s)).toList();
-    final done = visible.where(_isRead).toList();
+    final filtered = _filtered;
+    final unread = filtered.where((s) => !_isRead(s)).toList();
+    final done = filtered.where(_isRead).toList();
     return RefreshIndicator(
       onRefresh: _loadData,
       child: Column(
         children: [
           _buildProgressCard(),
+          _buildReadFilterRow(),
+          _buildSearchBar(),
           if (_letters.isNotEmpty) _buildFilterRow(),
           Expanded(
             child: visible.isEmpty
                 ? _buildEmpty()
-                : ListView(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                    children: [
-                      if (unread.isNotEmpty) _sectionHeader('غير مقروء (${unread.length})', Colors.red),
-                      ...unread.map((s) => _buildSubscriberCard(s)),
-                      if (done.isNotEmpty) _sectionHeader('مقروء (${done.length})', Colors.green),
-                      ...done.map((s) => _buildSubscriberCard(s)),
-                    ],
-                  ),
+                : filtered.isEmpty
+                    ? _buildSearchEmpty()
+                    : ListView(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                        children: [
+                          if (unread.isNotEmpty) _sectionHeader('غير مقروء (${unread.length})', Colors.red),
+                          ...unread.map((s) => _buildSubscriberCard(s)),
+                          if (done.isNotEmpty) _sectionHeader('مقروء (${done.length})', Colors.green),
+                          ...done.map((s) => _buildSubscriberCard(s)),
+                        ],
+                      ),
           ),
         ],
       ),
     );
+  }
+
+  Widget _buildReadFilterRow() {
+    Widget chip(String label, bool? value, int count, Color color) {
+      final selected = _readFilter == value;
+      return Expanded(child: GestureDetector(
+        onTap: () => setState(() => _readFilter = selected ? null : value),
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 2),
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          decoration: BoxDecoration(
+            color: selected ? color.withOpacity(0.18) : Colors.grey[100],
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: selected ? color : Colors.grey[300]!),
+          ),
+          child: Text('$label ($count)', textAlign: TextAlign.center, style: TextStyle(
+            fontSize: 11, fontWeight: FontWeight.bold,
+            color: selected ? color : Colors.grey[600],
+          )),
+        ),
+      ));
+    }
+
+    final base = _searchQuery.trim().isEmpty ? _visible : _filtered;
+    final read = base.where(_isRead).length;
+    final unread = base.length - read;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: Row(children: [
+        chip('الكل', null, read + unread, const Color(0xFF0D47A1)),
+        chip('غير مقروء', false, unread, Colors.red),
+        chip('مقروء', true, read, Colors.green),
+      ]),
+    );
+  }
+
+  Widget _buildSearchBar() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: TextField(
+        controller: _searchController,
+        onChanged: (v) => setState(() => _searchQuery = v),
+        decoration: InputDecoration(
+          hintText: 'ابحث بالاسم، رقم العداد، أو الحي...',
+          prefixIcon: const Icon(Icons.search),
+          suffixIcon: _searchQuery.isNotEmpty
+              ? IconButton(
+                  icon: const Icon(Icons.clear),
+                  onPressed: () {
+                    _searchController.clear();
+                    setState(() => _searchQuery = '');
+                  },
+                )
+              : null,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+          filled: true,
+          fillColor: Colors.grey[100],
+          isDense: true,
+          contentPadding: const EdgeInsets.symmetric(vertical: 10),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearchEmpty() {
+    return Center(child: Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [Icon(Icons.search_off, size: 64, color: Colors.grey), SizedBox(height: 16), const Text('لا توجد نتائج مطابقة للبحث', style: TextStyle(color: Colors.grey))],
+    ));
   }
 
   Widget _sectionHeader(String title, Color color) {
@@ -229,33 +475,113 @@ class _DashboardScreenState extends State<DashboardScreen> {
     ));
   }
 
+  Widget _editPhoneDialog(Subscriber sub) {
+    final ctrl = TextEditingController(text: sub.phone);
+    return AlertDialog(
+      title: const Text('رقم هاتف المشترك'),
+      content: TextField(
+        controller: ctrl,
+        keyboardType: TextInputType.phone,
+        textDirection: TextDirection.ltr,
+        textAlign: TextAlign.left,
+        decoration: InputDecoration(
+          labelText: 'الهاتف',
+          hintText: 'مثال: 03/719130',
+          border: const OutlineInputBorder(),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('إلغاء')),
+        ElevatedButton(
+          onPressed: () async {
+            Navigator.pop(context);
+            try {
+              final res = await SyncService.instance.submitPhoneUpdate(sub.id, ctrl.text);
+              if (res != null) await _loadData();
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                  content: Text(res == null ? 'تم حفظ الرقم محلياً - بانتظار الإرسال' : 'تم حفظ رقم الهاتف'),
+                  backgroundColor: res == null ? Colors.orange : Colors.green,
+                ));
+              }
+            } catch (e) {
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                  content: Text('خطأ: $e'),
+                  backgroundColor: Colors.red,
+                ));
+              }
+            }
+          },
+          child: const Text('حفظ'),
+        ),
+      ],
+    );
+  }
+
   Widget _buildSubscriberCard(Subscriber sub) {
-    final now = DateTime.now();
-    final hasReading = sub.lastReading != null && sub.lastReading!['month'] == now.month && sub.lastReading!['year'] == now.year;
+    final readPeriod = BillingPeriod.forReading();
+    final collectPeriod = BillingPeriod.forCollection();
+    final isFrozen = sub.isActive == 0;
+    final hasReading = sub.lastReading != null && sub.lastReading!['month'] == readPeriod.month && sub.lastReading!['year'] == readPeriod.year;
+    final chipKind = isFrozen
+        ? (Colors.orange, 'مجمد')
+        : hasReading
+          ? (Colors.green, 'تمّت القراءة ✅')
+          : (Colors.red, 'لم يُقرأ بعد 🔴');
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: ListTile(
         onTap: () async {
-          await Navigator.push(context, MaterialPageRoute(builder: (_) => ReadingScreen(subscriber: sub)));
+          if (isFrozen) {
+            await Navigator.push(context, MaterialPageRoute(
+              builder: (_) => CollectScreen(subscriber: sub, month: collectPeriod.month, year: collectPeriod.year),
+            ));
+          } else if (hasReading) {
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+              content: Text('تم تسجيل قراءة هذا الشهر مسبقاً. القراءة تُسجّل مرة واحدة شهرياً، وسيُسمح بالتسجيل الشهر القادم'),
+              backgroundColor: Colors.orange,
+            ));
+          } else {
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => ReadingScreen(subscriber: sub)));
+          }
           _loadData();
         },
         title: Text(sub.name, style: const TextStyle(fontWeight: FontWeight.bold)),
-        subtitle: Text('${sub.zone ?? ''}${sub.neighborhood.isNotEmpty ? ' | ${sub.neighborhood}' : ''}${sub.ampere}${sub.meterNumber.isNotEmpty ? ' | عداد ${sub.meterNumber}' : ''}'),
+        subtitle: Text.rich(
+          TextSpan(children: [
+            TextSpan(text: '${sub.zone ?? ''}'),
+            if (sub.neighborhood.isNotEmpty) TextSpan(text: ' | ${sub.neighborhood}'),
+            TextSpan(text: sub.ampere),
+            if (sub.meterNumber.isNotEmpty) TextSpan(text: ' | عداد ${ltrIsolate(sub.meterNumber)}'),
+            if (sub.phone.isNotEmpty) TextSpan(text: ' | هاتف ${ltrIsolate(sub.phone)}'),
+          ]),
+        ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
+            IconButton(
+              icon: const Icon(Icons.phone, color: Colors.green),
+              tooltip: sub.phone.isNotEmpty ? 'تعديل رقم الهاتف' : 'إضافة رقم الهاتف',
+              onPressed: () => showDialog(context: context, builder: (_) => _editPhoneDialog(sub)),
+            ),
             Column(
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Chip(
-                  label: Text(hasReading ? 'تمّت القراءة ✅' : 'لم يُقرأ بعد 🔴', style: const TextStyle(fontSize: 11, color: Colors.white)),
-                  backgroundColor: hasReading ? Colors.green : Colors.red,
+                  label: Text(chipKind.$2, style: const TextStyle(fontSize: 11, color: Colors.white)),
+                  backgroundColor: chipKind.$1,
                   padding: EdgeInsets.zero,
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 const SizedBox(height: 4),
-                Text('\$${sub.monthlyRate.toStringAsFixed(2)}', style: const TextStyle(color: Color(0xFF0D47A1), fontWeight: FontWeight.bold)),
+                Text(
+                  isFrozen && sub.debtTotal != null && sub.debtTotal! > 0
+                      ? 'دين: \$${sub.debtTotal!.toStringAsFixed(2)}'
+                      : '\$${sub.monthlyRate.toStringAsFixed(2)}',
+                  style: TextStyle(color: isFrozen ? Colors.red : const Color(0xFF0D47A1), fontWeight: FontWeight.bold),
+                ),
               ],
             ),
             const SizedBox(width: 8),
@@ -266,8 +592,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 await Navigator.push(context, MaterialPageRoute(
                   builder: (_) => CollectScreen(
                     subscriber: sub,
-                    month: now.month,
-                    year: now.year,
+                    month: collectPeriod.month,
+                    year: collectPeriod.year,
                   ),
                 ));
                 _loadData();

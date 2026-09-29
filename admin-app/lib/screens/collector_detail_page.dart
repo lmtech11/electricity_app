@@ -25,6 +25,7 @@ class CollectorDetailPage extends StatefulWidget {
 
 class _CollectorDetailPageState extends State<CollectorDetailPage> {
   List<dynamic> _subscribers = [];
+  List<dynamic> _receipts = [];
   Map<String, dynamic>? _stats;
   bool _loading = true;
   int? _filterMonth;
@@ -42,7 +43,7 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
     setState(() => _loading = true);
     try {
       final stats = await ApiService.getCollectorStats(widget.collectorId, month: _filterMonth, year: _filterYear);
-      if (mounted) setState(() { _stats = stats; _subscribers = (stats['subscribers'] as List<dynamic>?) ?? []; _loading = false; });
+      if (mounted) setState(() { _stats = stats; _subscribers = (stats['subscribers'] as List<dynamic>?) ?? []; _receipts = (stats['receipts'] as List<dynamic>?) ?? []; _loading = false; });
     } catch (e) { if (mounted) setState(() => _loading = false); }
   }
 
@@ -77,9 +78,63 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
           _infoRow('المحصّل', '\$${((stats['monthCollected'] as num?) ?? 0).toStringAsFixed(2)}', valueColor: Colors.green),
           _infoRow('المتبقي', '\$${((stats['monthRemaining'] as num?) ?? 0).toStringAsFixed(2)}', valueColor: Colors.red),
           _infoRow('إجمالي الديون', '\$${((stats['debtTotal'] as num?) ?? 0).toStringAsFixed(2)}', valueColor: Colors.red),
+          const Divider(),
+          _infoRow('الرصيد الافتتاحي', '\$${((stats['openingBalance'] as num?) ?? 0).toStringAsFixed(2)}'),
+          _infoRow('الإجمالي المحصّل (كل الوقت)', '\$${((stats['collectedTotal'] as num?) ?? 0).toStringAsFixed(2)}', valueColor: Colors.green),
+          _infoRow('المستلم منه', '\$${((stats['receivedTotal'] as num?) ?? 0).toStringAsFixed(2)}', valueColor: Colors.green),
+          _infoRow('الرصيد الحالي', '\$${((stats['balance'] as num?) ?? 0).toStringAsFixed(2)}',
+              valueColor: ((stats['balance'] as num?) ?? 0) > 0 ? Colors.red : Colors.green),
+          const SizedBox(height: 8),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            TextButton.icon(
+              onPressed: () => _showOpeningBalanceDialog(),
+              icon: const Icon(Icons.tune, size: 16),
+              label: const Text('الرصيد الافتتاحي'),
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+            ),
+            TextButton.icon(
+              onPressed: () => _showReceiveDialog(settle: false),
+              icon: const Icon(Icons.payments, size: 16),
+              label: const Text('استلام مبلغ'),
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+            ),
+            TextButton.icon(
+              onPressed: ((stats['balance'] as num?) ?? 0) > 0 ? () => _showReceiveDialog(settle: true) : null,
+              icon: const Icon(Icons.done_all, size: 16),
+              label: const Text('تسوية'),
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+            ),
+          ]),
         ]),
       )),
       const SizedBox(height: 12),
+      Text('السندات التي أغلقها هذا الحساب (${_receipts.length})', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 4),
+      Text('المحصل هو من أغلق السند، حتى لو أخذ القراءة غيره.', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+      const SizedBox(height: 8),
+      if (_receipts.isEmpty)
+        const Center(child: Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('لا توجد سندات مغلقة', style: TextStyle(color: Colors.grey))))
+      else
+        ..._receipts.map((r) => Card(margin: const EdgeInsets.symmetric(vertical: 3), child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Expanded(child: Text('${r['subscriber_name'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14))),
+              Text('\$${((r['amount'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Colors.green)),
+            ]),
+            const SizedBox(height: 4),
+            Row(children: [
+              if ((r['meter_number'] ?? '') != '') Text('العداد: ${r['meter_number']}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+              const Spacer(),
+              Text(r['paid_at']?.toString() ?? '', style: const TextStyle(fontSize: 11, color: Colors.black38)),
+            ]),
+            if ((r['note'] ?? '') != '') Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(r['note'].toString(), style: const TextStyle(fontSize: 11, color: Colors.black54, fontStyle: FontStyle.italic)),
+            ),
+          ],
+        )))),
+      const SizedBox(height: 16),
       Text('المشتركون الذين جبى منهم هذا الشهر (${_subscribers.length})', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
       const SizedBox(height: 8),
       if (_subscribers.isEmpty)
@@ -107,6 +162,129 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
           ],
         )))),
     ]);
+  }
+
+  void _showOpeningBalanceDialog() {
+    final ctl = TextEditingController(text: ((_stats?['openingBalance'] as num?) ?? 0).toStringAsFixed(2));
+    bool saving = false;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('الرصيد الافتتاحي'),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              Text('الجابي: ${widget.collectorName}', style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'المبلغ بالدولار', prefixText: '\$ ', border: OutlineInputBorder()),
+              ),
+            ]),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: saving ? null : () async {
+                  final amount = double.tryParse(ctl.text);
+                  if (amount == null || amount < 0) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ غير صالح'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  setDialogState(() => saving = true);
+                  try {
+                    await ApiService.setCollectorOpeningBalance(widget.collectorId, amount);
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    _load();
+                  } catch (e) {
+                    setDialogState(() => saving = false);
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                  }
+                },
+                child: saving ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Text('حفظ'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showReceiveDialog({required bool settle}) {
+    final balance = ((_stats?['balance'] as num?) ?? 0).toDouble();
+    final ctl = TextEditingController();
+    final noteCtl = TextEditingController();
+    bool saving = false;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: Text(settle ? 'تسوية الرصيد' : 'استلام مبلغ من الجابي'),
+            content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('الجابي: ${widget.collectorName}', style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              Row(children: [
+                const Text('الرصيد الحالي:', style: TextStyle(fontSize: 14)),
+                const SizedBox(width: 8),
+                Text('\$${balance.toStringAsFixed(2)}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.red)),
+              ]),
+              const SizedBox(height: 16),
+              TextField(
+                controller: ctl,
+                autofocus: true,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText: 'المبلغ المستلم',
+                  hintText: settle ? balance.toStringAsFixed(2) : null,
+                  prefixText: '\$ ',
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: noteCtl,
+                decoration: const InputDecoration(labelText: 'ملاحظة (اختياري)', border: OutlineInputBorder()),
+              ),
+            ]),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: saving ? null : () async {
+                  double amount;
+                  if (settle && ctl.text.trim().isEmpty) {
+                    amount = balance;
+                  } else {
+                    amount = double.tryParse(ctl.text) ?? (settle ? balance : double.nan);
+                  }
+                  if (amount.isNaN || amount <= 0) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ غير صالح'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  setDialogState(() => saving = true);
+                  try {
+                    await ApiService.receiveFromCollector(widget.collectorId, amount, note: noteCtl.text);
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    _load();
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تم تسجيل الاستلام: \$${amount.toStringAsFixed(2)}'), backgroundColor: Colors.green));
+                  } catch (e) {
+                    setDialogState(() => saving = false);
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                  }
+                },
+                child: saving ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : Text(settle ? 'تسوية' : 'استلام'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _infoRow(String l, String v, {Color? valueColor}) => Padding(

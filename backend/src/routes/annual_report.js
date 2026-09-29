@@ -14,8 +14,10 @@ router.get('/:zone/:year', auth, (req, res) => {
     const db = getDb();
     const zoneName = req.params.zone;
     const year = parseInt(req.params.year);
+    const month = req.query.month ? parseInt(req.query.month) : null;
     const zoneId = getZoneId(db, zoneName);
     if (!zoneId) return res.status(404).json({ error: 'المنطقة غير موجودة' });
+    if (month && (month < 1 || month > 12)) return res.status(400).json({ error: 'الشهر يجب أن يكون بين 1 و 12' });
 
     const months = [];
     let totalIncome = 0;
@@ -57,6 +59,12 @@ router.get('/:zone/:year', auth, (req, res) => {
         [zoneId, mStr, year.toString()]
       );
 
+      const maintenanceExpense = db.get(
+        `SELECT COALESCE(SUM(cost), 0) as total FROM generator_maintenance
+         WHERE zone = ? AND strftime('%m', date) = ? AND strftime('%Y', date) = ?`,
+        [zoneName, mStr, year.toString()]
+      );
+
       const debtIncome = db.get(
         `SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements ds
          JOIN subscribers s ON ds.subscriber_id = s.id
@@ -64,8 +72,20 @@ router.get('/:zone/:year', auth, (req, res) => {
         [zoneId, mStr, year.toString()]
       );
 
-      const income = invoiceIncome.total + annualIncome.total + debtIncome.total;
-      const expenses = fuelExpense.total + oilExpense.total + generalExpense.total;
+      const manualIncome = db.get(
+        `SELECT COALESCE(SUM(amount), 0) as total FROM annual_entries
+         WHERE zone_id = ? AND kind = 'income' AND month = ? AND year = ?`,
+        [zoneId, m, year]
+      );
+
+      const manualExpense = db.get(
+        `SELECT COALESCE(SUM(amount), 0) as total FROM annual_entries
+         WHERE zone_id = ? AND kind = 'expense' AND month = ? AND year = ?`,
+        [zoneId, m, year]
+      );
+
+      const income = invoiceIncome.total + annualIncome.total + debtIncome.total + manualIncome.total;
+      const expenses = fuelExpense.total + oilExpense.total + generalExpense.total + maintenanceExpense.total + manualExpense.total;
       totalIncome += income;
       totalExpenses += expenses;
 
@@ -74,16 +94,19 @@ router.get('/:zone/:year', auth, (req, res) => {
         invoice_income: invoiceIncome.total,
         annual_sub_income: annualIncome.total,
         debt_settlement_income: debtIncome.total,
+        manual_income: manualIncome.total,
         total_income: income,
         fuel_expense: fuelExpense.total,
         oil_expense: oilExpense.total,
         general_expense: generalExpense.total,
+        maintenance_expense: maintenanceExpense.total,
+        manual_expense: manualExpense.total,
         total_expenses: expenses,
         net: income - expenses
       });
     }
 
-    res.json({
+    const response = {
       year: year,
       months: months,
       totals: {
@@ -91,7 +114,64 @@ router.get('/:zone/:year', auth, (req, res) => {
         total_expenses: totalExpenses,
         net_profit: totalIncome - totalExpenses
       }
-    });
+    };
+
+    if (month) {
+      const mStr = month.toString().padStart(2, '0');
+      const generators = db.all('SELECT id, name FROM generators WHERE zone_id = ? ORDER BY id', [zoneId]);
+
+      const generalByCategory = db.all(
+        `SELECT c.name as category, COALESCE(SUM(g.amount), 0) as total
+         FROM general_expenses g
+         JOIN general_expense_categories c ON g.category_id = c.id
+         WHERE g.zone_id = ? AND strftime('%m', g.date) = ? AND strftime('%Y', g.date) = ?
+         GROUP BY c.name ORDER BY total DESC`,
+        [zoneId, mStr, year.toString()]
+      );
+
+      const fuelByGenerator = db.all(
+        `SELECT g.id, g.name as generator_name, COALESCE(SUM(f.total_cost), 0) as total
+         FROM fuel_entries f JOIN generators g ON f.generator_id = g.id
+         WHERE f.zone = ? AND strftime('%m', f.date) = ? AND strftime('%Y', f.date) = ?
+         GROUP BY g.id ORDER BY total DESC`,
+        [zoneName, mStr, year.toString()]
+      );
+
+      const oilByMotor = db.all(
+        `SELECT g.name as generator_name, o.motor_number, COALESCE(SUM(o.cost), 0) as total
+         FROM oil_changes o JOIN generators g ON o.generator_id = g.id
+         WHERE o.zone = ? AND strftime('%m', o.date) = ? AND strftime('%Y', o.date) = ?
+         GROUP BY g.id, o.motor_number ORDER BY g.id, o.motor_number`,
+        [zoneName, mStr, year.toString()]
+      );
+
+      const maintenanceByMotor = db.all(
+        `SELECT g.name as generator_name, m.motor_number, COALESCE(SUM(m.cost), 0) as total
+         FROM generator_maintenance m JOIN generators g ON m.generator_id = g.id
+         WHERE m.zone = ? AND strftime('%m', m.date) = ? AND strftime('%Y', m.date) = ?
+         GROUP BY g.id, m.motor_number ORDER BY g.id, m.motor_number`,
+        [zoneName, mStr, year.toString()]
+      );
+
+      const entries = db.all(
+        `SELECT kind, amount, notes, entry_date FROM annual_entries
+         WHERE zone_id = ? AND month = ? AND year = ? ORDER BY id`,
+        [zoneId, month, year]
+      );
+
+      const monthDetail = months.find((m) => m.month === month) || null;
+
+      response.month_detail = {
+        ...monthDetail,
+        general_by_category: generalByCategory,
+        fuel_by_generator: fuelByGenerator,
+        oil_by_motor: oilByMotor,
+        maintenance_by_motor: maintenanceByMotor,
+        manual_entries: entries
+      };
+    }
+
+    res.json(response);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

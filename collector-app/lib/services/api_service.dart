@@ -1,8 +1,46 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import '../config/api_config.dart';
 import 'auth_service.dart';
+import 'local_db.dart';
+
+/// The server answered, and rejected the request. Retrying will not help.
+class ApiException implements Exception {
+  final int statusCode;
+  final String message;
+  ApiException(this.statusCode, this.message);
+  bool get isAuthError => statusCode == 401;
+  @override
+  String toString() => message;
+}
+
+/// The request never reached the server (offline, DNS, timeout). Retryable.
+class NetworkException implements Exception {
+  final String message;
+  NetworkException([this.message = 'لا يوجد اتصال بالإنترنت']);
+  @override
+  String toString() => message;
+}
+
+/// Wrap transport failures so callers can branch on NetworkException vs ApiException.
+Future<T> _guard<T>(Future<T> Function() run) async {
+  try {
+    return await run();
+  } on ApiException {
+    rethrow;
+  } on SocketException {
+    throw NetworkException('تعذر الاتصال بالخادم - سيتم الحفظ محلياً');
+  } on HttpException {
+    throw NetworkException('انقطع الاتصال بالخادم');
+  } on TimeoutException {
+    throw NetworkException('انتهت مهلة الاتصال - سيتم الحفظ محلياً');
+  } on http.ClientException {
+    throw NetworkException('تعذر الاتصال والخادم - سيتم الحفظ محلياً');
+  }
+}
 
 class ApiService {
   static Future<Map<String, String>> _headers() async => await AuthService.getAuthHeaders();
@@ -16,20 +54,39 @@ class ApiService {
     }
   }
 
-  static Future<List<dynamic>> getZoneSubscribers(String zone) async {
-    final url = ApiConfig.zoneSubscribersUrl(zone);
-    print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
-    if (res.statusCode == 200) {
-      try {
-        return jsonDecode(res.body);
-      } catch (e) {
-        print('خطأ في تحليل JSON: ${res.body}');
-        throw Exception('فشل تحليل البيانات');
-      }
+  static Future<List<dynamic>> getZoneSubscribers(String zone) => _guard(() async {
+        final url = ApiConfig.zoneSubscribersUrl(zone);
+        print('GET: $url');
+        final res = await http.get(Uri.parse(url), headers: await _headers());
+        if (res.statusCode == 200) {
+          try {
+            return jsonDecode(res.body) as List<dynamic>;
+          } catch (e) {
+            print('خطأ في تحليل JSON: ${res.body}');
+            throw ApiException(200, 'فشل تحليل البيانات');
+          }
+        }
+        print('خطأ ${res.statusCode}: ${res.body}');
+        throw ApiException(res.statusCode, _extractError(res.body));
+      });
+
+  /// Zone subscribers with an offline fallback: a successful fetch refreshes the on-device
+  /// cache, and a network failure transparently serves the last good snapshot.
+  /// The [fromCache] result tells the UI whether the data is stale.
+  static Future<({List<dynamic> data, bool fromCache, DateTime? cachedAt})> getZoneSubscribersCached(String zone) async {
+    try {
+      final data = await getZoneSubscribers(zone);
+      await LocalDb.instance.cacheZoneSubscribers(zone, data);
+      return (data: data, fromCache: false, cachedAt: DateTime.now());
+    } on NetworkException {
+      final cached = await LocalDb.instance.cachedZoneSubscribers(zone);
+      final ts = await LocalDb.instance.lastSyncAt();
+      return (
+        data: cached,
+        fromCache: true,
+        cachedAt: ts == null ? null : DateTime.fromMillisecondsSinceEpoch(ts)
+      );
     }
-    print('خطأ ${res.statusCode}: ${res.body}');
-    throw Exception(_extractError(res.body));
   }
 
   static Future<Map<String, dynamic>> getSubscriberDetail(int id) async {
@@ -48,10 +105,31 @@ class ApiService {
     throw Exception(_extractError(res.body));
   }
 
+  static Future<Map<String, dynamic>> updateSubscriberPhone(int subscriberId, String phone) => _guard(() async {
+    final url = ApiConfig.subscriberPhoneUrl(subscriberId);
+    print('PUT: $url');
+    final res = await http.put(
+      Uri.parse(url),
+      headers: await _headers(),
+      body: jsonEncode({'phone': phone.trim()}),
+    );
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw ApiException(200, 'فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw ApiException(res.statusCode, _extractError(res.body));
+  });
+
   static Future<Map<String, dynamic>> saveReading({
     required int subscriberId, required double oldReading, required double newReading,
     required int month, required int year, String? date, XFile? photo,
-  }) async {
+    String? clientOpId,
+  }) => _guard(() async {
     final url = ApiConfig.readingsUrl;
     print('POST: $url');
     final token = await AuthService.getToken();
@@ -63,20 +141,21 @@ class ApiService {
     request.fields['month'] = month.toString();
     request.fields['year'] = year.toString();
     if (date != null) request.fields['date'] = date;
+    if (clientOpId != null) request.fields['client_op_id'] = clientOpId;
     if (photo != null) request.files.add(await http.MultipartFile.fromPath('photo', photo.path));
     final streamed = await request.send();
     final res = await http.Response.fromStream(streamed);
     if (res.statusCode == 200) {
       try {
-        return jsonDecode(res.body);
+        return jsonDecode(res.body) as Map<String, dynamic>;
       } catch (e) {
         print('خطأ في تحليل JSON: ${res.body}');
-        throw Exception('فشل تحليل البيانات');
+        throw ApiException(200, 'فشل تحليل البيانات');
       }
     }
     print('خطأ ${res.statusCode}: ${res.body}');
-    throw Exception(_extractError(res.body));
-  }
+    throw ApiException(res.statusCode, _extractError(res.body));
+  });
 
   static Future<Map<String, dynamic>> createInvoice(int readingId, int subscriberId, double total) async {
     final url = ApiConfig.invoicesUrl;
@@ -167,6 +246,51 @@ class ApiService {
   static double? _cachedRate;
   static DateTime? _lastFetch;
 
+  static Future<Map<String, dynamic>> getSubscriberDebts(int subscriberId) async {
+    final url = ApiConfig.subscriberDebtsUrl(subscriberId);
+    print('GET: $url');
+    final res = await http.get(Uri.parse(url), headers: await _headers());
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw Exception('فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw Exception(_extractError(res.body));
+  }
+
+  static Future<void> settleDebt(int debtId) async {
+    final url = ApiConfig.settleDebtUrl(debtId);
+    print('POST: $url');
+    final res = await http.post(Uri.parse(url), headers: await _headers());
+    if (res.statusCode != 200) {
+      print('خطأ ${res.statusCode}: ${res.body}');
+      throw Exception(_extractError(res.body));
+    }
+  }
+
+  static Future<Map<String, dynamic>> settleSubscriberDebts(int subscriberId, double amount, {String? clientOpId}) => _guard(() async {
+    final url = '${ApiConfig.baseUrl}/api/debts/subscriber/$subscriberId/settle';
+    print('POST: $url amount=$amount');
+    final res = await http.post(
+      Uri.parse(url),
+      headers: await _headers(),
+      body: jsonEncode({'amount': amount, if (clientOpId != null) 'client_op_id': clientOpId}),
+    );
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } catch (e) {
+        throw ApiException(200, 'فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw ApiException(res.statusCode, _extractError(res.body));
+  });
+
   static Future<double> getExchangeRate() async {
     if (_cachedRate != null && _lastFetch != null &&
         DateTime.now().difference(_lastFetch!).inHours < 24) {
@@ -184,11 +308,63 @@ class ApiService {
     throw Exception(_extractError(res.body));
   }
 
-  static Future<Map<String, dynamic>> recordPayment(int invoiceId, int subscriberId, double amount) async {
+  static Future<Map<String, dynamic>> recordPayment(int invoiceId, int subscriberId, double amount, {String? clientOpId}) => _guard(() async {
     final url = ApiConfig.paymentsUrl;
     print('POST: $url');
     final res = await http.post(Uri.parse(url),
-      headers: await _headers(), body: jsonEncode({'invoice_id': invoiceId, 'subscriber_id': subscriberId, 'amount': amount}));
+      headers: await _headers(),
+      body: jsonEncode({
+        'invoice_id': invoiceId,
+        'subscriber_id': subscriberId,
+        'amount': amount,
+        if (clientOpId != null) 'client_op_id': clientOpId,
+      }));
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw ApiException(200, 'فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw ApiException(res.statusCode, _extractError(res.body));
+  });
+
+  /// Combined invoice + debt + installation collection.
+  /// The server requires `invoice_id`, so it must always be supplied by the caller.
+  static Future<Map<String, dynamic>> collectPayment(int subscriberId, int invoiceId, double amount, {String? clientOpId}) => _guard(() async {
+    final url = ApiConfig.collectPaymentUrl;
+    print('POST: $url subscriberId=$subscriberId invoiceId=$invoiceId amount=$amount');
+    final res = await http.post(
+      Uri.parse(url),
+      headers: await _headers(),
+      body: jsonEncode({
+        'subscriber_id': subscriberId,
+        'invoice_id': invoiceId,
+        'amount': amount,
+        if (clientOpId != null) 'client_op_id': clientOpId,
+      }),
+    );
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw ApiException(200, 'فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw ApiException(res.statusCode, _extractError(res.body));
+  });
+
+  static Future<Map<String, dynamic>> getInvoices({required String zone, required int month, required int year, String? neighborhood, String? status, bool? debtors}) async {
+    var url = '${ApiConfig.invoicesUrl}?zone=${Uri.encodeComponent(zone)}&month=$month&year=$year';
+    if (neighborhood != null && neighborhood.isNotEmpty) url += '&neighborhood=${Uri.encodeComponent(neighborhood)}';
+    if (status != null) url += '&status=$status';
+    if (debtors != null && debtors) url += '&debtors=true';
+    print('GET: $url');
+    final res = await http.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
@@ -201,10 +377,83 @@ class ApiService {
     throw Exception(_extractError(res.body));
   }
 
-  static Future<Map<String, dynamic>> getInvoices({required String zone, required int month, required int year, String? neighborhood, String? status}) async {
-    var url = '${ApiConfig.invoicesUrl}?zone=${Uri.encodeComponent(zone)}&month=$month&year=$year';
-    if (neighborhood != null && neighborhood.isNotEmpty) url += '&neighborhood=${Uri.encodeComponent(neighborhood)}';
-    if (status != null) url += '&status=$status';
+  static Future<List<dynamic>> getAnnualSubscribers(String zone, {String? neighborhood}) async {
+    var url = ApiConfig.annualSubscribersUrl(zone);
+    if (neighborhood != null && neighborhood.isNotEmpty) {
+      url += '?neighborhood=${Uri.encodeComponent(neighborhood)}';
+    }
+    print('GET: $url');
+    final res = await http.get(Uri.parse(url), headers: await _headers());
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body);
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw Exception('فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw Exception(_extractError(res.body));
+  }
+
+  static Future<Map<String, dynamic>> submitAnnualReading(int id, Map<String, dynamic> data) => _guard(() async {
+    final url = ApiConfig.annualSubscriberReadUrl(id);
+    print('POST: $url');
+    final res = await http.post(
+      Uri.parse(url),
+      headers: await _headers(),
+      body: jsonEncode(data),
+    );
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw ApiException(200, 'فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw ApiException(res.statusCode, _extractError(res.body));
+  });
+
+  static Future<List<dynamic>> getAnnualReadings(int id) async {
+    final url = ApiConfig.annualSubscriberReadingsUrl(id);
+    print('GET: $url');
+    final res = await http.get(Uri.parse(url), headers: await _headers());
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body);
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw Exception('فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw Exception(_extractError(res.body));
+  }
+
+  static Future<Map<String, dynamic>> collectAnnualPayment(int id, Map<String, dynamic> data) => _guard(() async {
+    final url = ApiConfig.annualSubscriberCollectUrl(id);
+    print('POST: $url');
+    final res = await http.post(
+      Uri.parse(url),
+      headers: await _headers(),
+      body: jsonEncode(data),
+    );
+    if (res.statusCode == 200) {
+      try {
+        return jsonDecode(res.body) as Map<String, dynamic>;
+      } catch (e) {
+        print('خطأ في تحليل JSON: ${res.body}');
+        throw ApiException(200, 'فشل تحليل البيانات');
+      }
+    }
+    print('خطأ ${res.statusCode}: ${res.body}');
+    throw ApiException(res.statusCode, _extractError(res.body));
+  });
+
+  static Future<List<dynamic>> getAnnualSubscriberHistory(int id) async {
+    final url = ApiConfig.annualSubscriberHistoryUrl(id);
     print('GET: $url');
     final res = await http.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {

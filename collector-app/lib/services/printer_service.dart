@@ -9,6 +9,7 @@ import 'package:image/image.dart' as img;
 import 'package:http/http.dart' as http;
 import '../models/subscriber.dart';
 import '../config/api_config.dart';
+import '../utils/bidi.dart';
 import 'auth_service.dart';
 
 class PrinterService {
@@ -192,9 +193,102 @@ class PrinterService {
     }
   }
 
+  Future<bool> printDebtReceipt({required Subscriber subscriber, required double exchangeRate, required double totalDebt, double paidDebt = 0}) async {
+    try {
+      final connected = await PrintBluetoothThermal.connectionStatus;
+      if (!connected) {
+        throw Exception('الطابعة غير متصلة، يرجى الاتصال أولاً من الإعدادات');
+      }
+      final data = _ReceiptData(
+        zone: subscriber.zone ?? '',
+        invoiceNumber: '',
+        month: '',
+        date: _formatDate(),
+        subscriberName: subscriber.name,
+        meterNumber: subscriber.meterNumber.isNotEmpty ? subscriber.meterNumber : subscriber.id.toString(),
+        ampere: subscriber.ampere,
+        newReading: '',
+        oldReading: '',
+        consumption: '',
+        kwhRate: 0,
+        monthlyRate: 0,
+        amountDue: totalDebt,
+        discount: 0,
+        previousDebt: 0,
+        remaining: totalDebt,
+        exchangeRate: exchangeRate,
+        debtOnly: true,
+        debtTotal: totalDebt,
+        debtPaid: paidDebt,
+      );
+      final widget = _buildReceiptWidget(data, _printWidth);
+      return await _captureAndPrint(widget);
+    } on Exception catch (e, s) {
+      print('printDebtReceipt ERROR: ${e.toString()}\n$s');
+      rethrow;
+    } catch (e, s) {
+      print('printDebtReceipt ERROR: $e\n$s');
+      throw Exception('حدث خطأ غير متوقع أثناء الطباعة');
+    }
+  }
+
+  Future<bool> printCombinedReceipt({
+    required Map<String, dynamic> invoice,
+    required Subscriber subscriber,
+    required double exchangeRate,
+    required double debtTotal,
+    required double installValue,
+    required double combinedDue,
+    required double paidAmount,
+    required double remainingTotal,
+  }) async {
+    try {
+      final connected = await PrintBluetoothThermal.connectionStatus;
+      if (!connected) {
+        throw Exception('الطابعة غير متصلة، يرجى الاتصال أولاً من الإعدادات');
+      }
+      final data = _ReceiptData(
+        zone: invoice['zone'] as String? ?? subscriber.zone ?? '',
+        invoiceNumber: (invoice['invoice_number'] ?? invoice['id']).toString(),
+        month: _monthName((invoice['month'] as num?)?.toInt() ?? DateTime.now().month),
+        date: _formatDate(),
+        subscriberName: subscriber.name,
+        meterNumber: subscriber.meterNumber.isNotEmpty ? subscriber.meterNumber : subscriber.id.toString(),
+        ampere: subscriber.ampere,
+        newReading: (invoice['new_reading'] ?? 0).toStringAsFixed(0),
+        oldReading: (invoice['old_reading'] ?? 0).toStringAsFixed(0),
+        consumption: (invoice['consumption'] ?? 0).toStringAsFixed(0),
+        kwhRate: _toDouble(invoice['kwh_rate'] ?? invoice['kwhRate'] ?? 0),
+        monthlyRate: _toDouble(invoice['monthly_rate'] ?? invoice['monthlyRate'] ?? 0),
+        amountDue: _toDouble(invoice['total'] ?? invoice['amount_due'] ?? 0),
+        discount: _toDouble(invoice['discount']),
+        previousDebt: 0,
+        remaining: remainingTotal,
+        paid: paidAmount,
+        exchangeRate: exchangeRate,
+        debtTotal: debtTotal,
+        installValue: installValue,
+        combinedDue: combinedDue,
+      );
+      final widget = _buildReceiptWidget(data, _printWidth);
+      return await _captureAndPrint(widget);
+    } on Exception catch (e, s) {
+      print('printCombinedReceipt ERROR: ${e.toString()}\n$s');
+      rethrow;
+    } catch (e, s) {
+      print('printCombinedReceipt ERROR: $e\n$s');
+      throw Exception('حدث خطأ غير متوقع أثناء الطباعة');
+    }
+  }
+
   String _monthName(int month) {
     const names = ['', 'كانون الثاني', 'شباط', 'آذار', 'نيسان', 'أيار', 'حزيران', 'تموز', 'آب', 'أيلول', 'تشرين الأول', 'تشرين الثاني', 'كانون الأول'];
     return month >= 1 && month <= 12 ? names[month] : '';
+  }
+
+  double _toDouble(dynamic v) {
+    if (v is num) return v.toDouble();
+    return double.tryParse(v?.toString() ?? '') ?? 0;
   }
 
   _ReceiptData _extractReceiptData(Map<String, dynamic> invoice, Subscriber subscriber, double exchangeRate) {
@@ -209,13 +303,169 @@ class PrinterService {
       newReading: (invoice['new_reading'] ?? 0).toStringAsFixed(0),
       oldReading: (invoice['old_reading'] ?? 0).toStringAsFixed(0),
       consumption: (invoice['consumption'] ?? 0).toStringAsFixed(0),
-      kwhRate: (invoice['kwh_rate'] ?? 0).toDouble(),
-      monthlyRate: (invoice['monthly_rate'] ?? 0).toDouble(),
-      amountDue: '\$${(invoice['amount_due'] ?? invoice['total'] ?? 0).toStringAsFixed(2)}',
-      discount: (invoice['discount'] ?? 0).toDouble(),
-      previousDebt: (invoice['previous_debt'] ?? 0).toDouble(),
-      remaining: (invoice['remaining'] ?? 0).toDouble(),
+      kwhRate: _toDouble(invoice['kwh_rate'] ?? invoice['kwhRate'] ?? 0),
+      monthlyRate: _toDouble(invoice['monthly_rate'] ?? invoice['monthlyRate'] ?? 0),
+      amountDue: _toDouble(invoice['total'] ?? invoice['amount_due'] ?? 0),
+      discount: _toDouble(invoice['discount']),
+      previousDebt: _toDouble(invoice['previous_debt']),
+      remaining: _toDouble(invoice['remaining']),
+      paid: _toDouble(invoice['paid']),
       exchangeRate: exchangeRate,
+    );
+  }
+
+  Future<bool> printAnnualReceipt({
+    required String zone,
+    required String subscriberName,
+    required String meterNumber,
+    required String ampere,
+    required String neighborhood,
+    required String startDate,
+    required double monthlyRate,
+    required double yearlyAmount,
+    required double paid,
+    required double remaining,
+    required int year,
+    double exchangeRate = 89500,
+  }) async {
+    try {
+      final connected = await PrintBluetoothThermal.connectionStatus;
+      if (!connected) {
+        throw Exception('الطابعة غير متصلة، يرجى الاتصال أولاً من الإعدادات');
+      }
+      final er = exchangeRate > 0 ? exchangeRate : await _getExchangeRate();
+      final widget = _buildAnnualReceiptWidget(
+        zone: zone,
+        subscriberName: subscriberName,
+        meterNumber: meterNumber,
+        ampere: ampere,
+        neighborhood: neighborhood,
+        startDate: startDate,
+        monthlyRate: monthlyRate,
+        yearlyAmount: yearlyAmount,
+        paid: paid,
+        remaining: remaining,
+        year: year,
+        exchangeRate: er,
+        width: _printWidth,
+      );
+      return await _captureAndPrint(widget);
+    } on Exception catch (e, s) {
+      print('printAnnualReceipt ERROR: ${e.toString()}\n$s');
+      rethrow;
+    } catch (e, s) {
+      print('printAnnualReceipt ERROR: $e\n$s');
+      throw Exception('حدث خطأ غير متوقع أثناء الطباعة');
+    }
+  }
+
+  Widget _buildAnnualReceiptWidget({
+    required String zone,
+    required String subscriberName,
+    required String meterNumber,
+    required String ampere,
+    required String neighborhood,
+    required String startDate,
+    required double monthlyRate,
+    required double yearlyAmount,
+    required double paid,
+    required double remaining,
+    required int year,
+    required double exchangeRate,
+    required int width,
+  }) {
+    const labelStyle = TextStyle(fontSize: 14, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const valueStyle = TextStyle(fontSize: 13, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const smallStyle = TextStyle(fontSize: 11, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const lbpStyle = TextStyle(fontSize: 13, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+
+    Widget line(String label, String value, {TextStyle? valStyle, bool ltr = true}) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(
+          textDirection: TextDirection.rtl,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('$label: ', style: labelStyle),
+            Text(value, style: valStyle ?? valueStyle, textDirection: ltr ? TextDirection.ltr : TextDirection.rtl),
+          ],
+        ),
+      );
+    }
+
+    Widget centerText(String text, {TextStyle? style}) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 1),
+        child: Text(text, textAlign: TextAlign.center, style: style ?? smallStyle),
+      );
+    }
+
+    Widget _amountBlock(String label, double usd) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          textDirection: TextDirection.rtl,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('$label: ', style: labelStyle),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  '\$${usd.toStringAsFixed(2)}',
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.black, fontFamily: 'Noto Sans Arabic'),
+                  textDirection: TextDirection.ltr,
+                ),
+                Text(_formatLBP(usd, exchangeRate), style: lbpStyle),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      width: width.toDouble(),
+      color: Colors.white,
+      padding: const EdgeInsets.all(8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Divider(thickness: 2),
+          centerText('اشتراك سنوي', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic', color: Colors.black)),
+          const Divider(thickness: 1),
+          line('السنة', year.toString(), ltr: false),
+          line('تاريخ الدفع', _formatDate()),
+          const Divider(thickness: 1),
+          line('اسم المشترك', subscriberName, ltr: false),
+          line('رقم العداد', meterNumber),
+          line('الامبيراج', ampere),
+          if (neighborhood.isNotEmpty) line('الحي', neighborhood, ltr: false),
+          if (startDate.isNotEmpty) line('بداية الاشتراك', startDate, ltr: false),
+          const Divider(thickness: 2),
+          _amountBlock('المبلغ السنوي', yearlyAmount),
+          if (monthlyRate > 0) _amountBlock('الرسم الشهري', monthlyRate),
+          _amountBlock('المدفوع', paid),
+          _amountBlock('المتبقي', remaining),
+          const Divider(thickness: 2),
+          const SizedBox(height: 6),
+          centerText(_phoneLine(_phonesFor(zone).$1, 'هاتف الصيانة')),
+          centerText(_phoneLine(_phonesFor(zone).$2, 'هاتف الجباية')),
+          const SizedBox(height: 4),
+          Text(
+            'عذرا من كل مشترك لا يبادر في تسديد الاشتراك السنوي في الوقت المحدد سيتم قطع الاشتراك دون سابق انذار',
+            textDirection: TextDirection.rtl,
+            textAlign: TextAlign.center,
+            softWrap: true,
+            style: const TextStyle(fontSize: 11, height: 1.4, fontFamily: 'Noto Sans Arabic', color: Colors.black),
+          ),
+          const SizedBox(height: 4),
+          centerText('Powered By LM Tech', style: const TextStyle(fontSize: 10)),
+          centerText('Thank you!', style: const TextStyle(fontSize: 10)),
+        ],
+      ),
     );
   }
 
@@ -224,15 +474,11 @@ class PrinterService {
     return '${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}';
   }
 
-  double _totalFromAmountDue(_ReceiptData data) {
-    return double.tryParse(data.amountDue.replaceFirst('\$', '')) ?? 0;
-  }
-
   Widget _buildTestWidget(String dateStr, int width) {
-    const labelStyle = TextStyle(fontSize: 13, fontFamily: 'Noto Sans Arabic');
-    const titleStyle = TextStyle(fontSize: 22, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic');
-    const subtitleStyle = TextStyle(fontSize: 16, fontFamily: 'Noto Sans Arabic');
-    const smallStyle = TextStyle(fontSize: 11, fontFamily: 'Noto Sans Arabic');
+    const labelStyle = TextStyle(fontSize: 14, fontFamily: 'Noto Sans Arabic', color: Colors.black, fontWeight: FontWeight.bold);
+    const titleStyle = TextStyle(fontSize: 22, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const subtitleStyle = TextStyle(fontSize: 16, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const smallStyle = TextStyle(fontSize: 11, fontFamily: 'Noto Sans Arabic', color: Colors.black);
 
     return Container(
       width: width.toDouble(),
@@ -262,8 +508,8 @@ class PrinterService {
           const SizedBox(height: 8),
           const Divider(thickness: 2),
           const SizedBox(height: 8),
-          const Text('هاتف الصيانة: 76/864270', textAlign: TextAlign.center, style: labelStyle),
-          const Text('هاتف الجباية: 70/688789', textAlign: TextAlign.center, style: labelStyle),
+          Text(labelledLtr('هاتف الصيانة', '76/864270'), textAlign: TextAlign.center, style: labelStyle),
+          Text(labelledLtr('هاتف الجباية', '70/688789'), textAlign: TextAlign.center, style: labelStyle),
           const SizedBox(height: 4),
           const Text('Powered By LM Tech', textAlign: TextAlign.center, style: smallStyle),
           const Text('Thank you!', textAlign: TextAlign.center, style: smallStyle),
@@ -273,11 +519,10 @@ class PrinterService {
   }
 
   Widget _buildReceiptWidget(_ReceiptData data, int width) {
-    const labelStyle = TextStyle(fontSize: 13, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic');
-    const valueStyle = TextStyle(fontSize: 13, fontFamily: 'Noto Sans Arabic');
-    const valueBoldStyle = TextStyle(fontSize: 14, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic');
-    const titleStyle = TextStyle(fontSize: 20, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic');
-    const smallStyle = TextStyle(fontSize: 10, fontFamily: 'Noto Sans Arabic');
+    const labelStyle = TextStyle(fontSize: 14, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const valueStyle = TextStyle(fontSize: 13, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const smallStyle = TextStyle(fontSize: 11, fontFamily: 'Noto Sans Arabic', color: Colors.black);
+    const lbpStyle = TextStyle(fontSize: 13, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic', color: Colors.black);
 
     Widget line(String label, String value, {TextStyle? valStyle}) {
       return Padding(
@@ -300,6 +545,51 @@ class PrinterService {
       );
     }
 
+    Widget _rateLine(String label, double usd, double er) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(
+          textDirection: TextDirection.rtl,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('$label: ', style: labelStyle),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text('\$${usd.toStringAsFixed(2)}', style: valueStyle, textDirection: TextDirection.ltr),
+                Text(_formatLBP(usd, er), style: lbpStyle),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
+    Widget _amountBlock(String label, double usd, double er) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          textDirection: TextDirection.rtl,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('$label: ', style: labelStyle),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  '\$${usd.toStringAsFixed(2)}',
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.black, fontFamily: 'Noto Sans Arabic'),
+                  textDirection: TextDirection.ltr,
+                ),
+                Text(_formatLBP(usd, er), style: lbpStyle),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
       width: width.toDouble(),
       color: Colors.white,
@@ -309,43 +599,52 @@ class PrinterService {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const Divider(thickness: 2),
+          if (data.debtOnly) ...[
+            centerText('سند دين', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, fontFamily: 'Noto Sans Arabic', color: Colors.red)),
+            const Divider(thickness: 1),
+          ],
           line('الشهر', data.month),
           line('تاريخ الدفع', data.date),
           const Divider(thickness: 1),
           line('اسم المشترك', data.subscriberName),
           line('رقم العداد', data.meterNumber),
           line('الامبيراج', data.ampere),
-          const Divider(thickness: 1),
-          if (data.kwhRate > 0) line('سعر الكيلو', _formatLBP(data.kwhRate, data.exchangeRate)),
-          if (data.monthlyRate > 0) line('رسم الاشتراك', _formatLBP(data.monthlyRate, data.exchangeRate)),
-          if (data.kwhRate > 0 || data.monthlyRate > 0) const Divider(thickness: 1),
-          line('العداد الحالي', data.newReading),
-          line('العداد السابق', data.oldReading),
-          line('الكيلوات المستهلكة', data.consumption),
           const Divider(thickness: 2),
-          line('المجموع', _formatLBP(_totalFromAmountDue(data), data.exchangeRate), valStyle: valueBoldStyle),
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              data.amountDue,
-              textAlign: TextAlign.left,
-              style: TextStyle(fontSize: 11, color: Colors.grey[700], fontFamily: 'Noto Sans Arabic'),
-            ),
-          ),
-          if (data.discount > 0) line('الخصم', '-\$${data.discount.toStringAsFixed(2)}'),
-          if (data.previousDebt > 0) line('دين سابق', '\$${data.previousDebt.toStringAsFixed(2)}'),
-          if (data.remaining > 0.01) line('المتبقي (دين جديد)', '\$${data.remaining.toStringAsFixed(2)}'),
+          if (data.debtOnly) ...[
+            _amountBlock('إجمالي الديون', data.debtTotal + data.debtPaid, data.exchangeRate),
+            line('المدفوع', '\$${data.debtPaid.toStringAsFixed(2)}'),
+            _amountBlock('المتبقي', data.debtTotal, data.exchangeRate),
+          ] else ...[
+            _rateLine('سعر الكيلو', data.kwhRate, data.exchangeRate),
+            _rateLine('اشتراك شهري', data.monthlyRate, data.exchangeRate),
+            const Divider(thickness: 1),
+            line('العداد الحالي', data.newReading),
+            line('العداد السابق', data.oldReading),
+            line('الكيلوات المستهلكة', data.consumption),
+const Divider(thickness: 2),
+          if (data.discount > 0) ...[
+            _amountBlock('المجموع', data.amountDue + data.discount, data.exchangeRate),
+            line('الخصم', '-\$${data.discount.toStringAsFixed(2)}'),
+            _amountBlock('المجموع بعد الخصم', data.amountDue, data.exchangeRate),
+          ] else
+            _amountBlock('المجموع', data.amountDue, data.exchangeRate),
+          if (data.debtTotal > 0.005) _amountBlock('الديون', data.debtTotal, data.exchangeRate),
+          if (data.installValue > 0.005) _amountBlock('التركيب', data.installValue, data.exchangeRate),
+          if (data.combinedDue > 0.005) _amountBlock('الإجمالي', data.combinedDue, data.exchangeRate),
+          _amountBlock('المدفوع', data.paid, data.exchangeRate),
+          if (data.remaining > 0.01) _amountBlock('المتبقي (دين جديد)', data.remaining, data.exchangeRate),
+          ],
           const Divider(thickness: 2),
           const SizedBox(height: 6),
-          centerText('هاتف الصيانة: 76/864270'),
-          centerText('هاتف الجباية: 70/688789'),
+          centerText(_phoneLine(_phonesFor(data.zone).$1, 'هاتف الصيانة')),
+          centerText(_phoneLine(_phonesFor(data.zone).$2, 'هاتف الجباية')),
           const SizedBox(height: 4),
           Text(
             'الرجاء دفع الفاتورة قبل العاشر من كل شهر. عذرا من كل مشترك لا يبادر في تسديد الفاتورة في الوقت المحدد سيتم قطع الاشتراك دون سابق انذار',
             textDirection: TextDirection.rtl,
             textAlign: TextAlign.center,
             softWrap: true,
-            style: const TextStyle(fontSize: 10, height: 1.4, fontFamily: 'Noto Sans Arabic'),
+            style: const TextStyle(fontSize: 11, height: 1.4, fontFamily: 'Noto Sans Arabic', color: Colors.black),
           ),
           const SizedBox(height: 4),
           centerText('Powered By LM Tech', style: const TextStyle(fontSize: 10)),
@@ -353,6 +652,17 @@ class PrinterService {
         ],
       ),
     );
+  }
+
+  String _phoneLine(String numbers, String label) {
+    return '$label: ${ltrIsolate(numbers)}';
+  }
+
+  (String, String) _phonesFor(String zone) {
+    if (zone == 'بيصور') {
+      return ('81/484652', '71/328022 / 03/719130');
+    }
+    return ('76/864270', '70/688789');
   }
 
   Future<bool> _captureAndPrint(Widget widget) async {
@@ -479,11 +789,19 @@ class _ReceiptData {
   final String consumption;
   final double kwhRate;
   final double monthlyRate;
-  final String amountDue;
+  final double amountDue;
   final double discount;
   final double previousDebt;
   final double remaining;
+  final double paid;
   final double exchangeRate;
+  final bool debtOnly;
+  final double debtTotal;
+  final double debtPaid;
+  final double installValue;
+  final double combinedDue;
+
+  double get finalTotal => amountDue + previousDebt;
 
   _ReceiptData({
     required this.zone,
@@ -502,6 +820,12 @@ class _ReceiptData {
     required this.discount,
     required this.previousDebt,
     required this.remaining,
+    this.paid = 0,
     this.exchangeRate = 89500,
+    this.debtOnly = false,
+    this.debtTotal = 0,
+    this.debtPaid = 0,
+    this.installValue = 0,
+    this.combinedDue = 0,
   });
 }

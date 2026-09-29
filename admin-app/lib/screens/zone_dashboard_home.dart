@@ -108,6 +108,8 @@ class _ZoneDashboardHomeState extends State<ZoneDashboardHome> {
                             initialMonth: _filterMonth, initialYear: _filterYear,
                             onChanged: (m, y) { _filterMonth = m; _filterYear = y; _load(); },
                           ),
+                          const SizedBox(height: 16),
+                          _buildCollectionBar(),
                           if (_filterMonth != null) _buildComparisonCard(),
                           if (isDesktop)
                             _buildDesktopStats()
@@ -155,6 +157,86 @@ class _ZoneDashboardHomeState extends State<ZoneDashboardHome> {
     return '${arabicMonths[_filterMonth! - 1]} $_filterYear';
   }
 
+  String _collectionPeriodLabel() {
+    if (_filterMonth == null) {
+      final now = DateTime.now();
+      return 'الشهر الحالي (${arabicMonths[now.month - 1]} ${now.year})';
+    }
+    return _monthYearLabel();
+  }
+
+  Widget _buildCollectionBar() {
+    final collected = (_stats!['monthCollected'] as num?)?.toDouble() ?? 0;
+    final target = (_stats!['monthTotal'] as num?)?.toDouble() ?? 0;
+    final achievedPct = target > 0 ? (collected / target * 100).clamp(0.0, 100.0) : 0.0;
+    final remaining = (target - collected).clamp(0.0, double.infinity);
+    final color = achievedPct >= 100 ? Colors.green : achievedPct >= 50 ? Colors.amber : Colors.red;
+    return Card(
+      color: color.withOpacity(0.08),
+      margin: const EdgeInsets.only(bottom: 16),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.flag_circle, color: color),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'هدف التحصيل - ${_collectionPeriodLabel()}',
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('المحصّل حتى الآن', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+                  Text('${collected.toStringAsFixed(2)} \$', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.green)),
+                ]),
+                Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  Text('الهدف الشهري', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+                  Text('${target.toStringAsFixed(2)} \$', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                ]),
+              ],
+            ),
+            const SizedBox(height: 12),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: LinearProgressIndicator(
+                value: target > 0 ? (collected / target).clamp(0.0, 1.0) : 0,
+                minHeight: 14,
+                backgroundColor: Colors.grey[300],
+                valueColor: AlwaysStoppedAnimation<Color>(color),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'الإنجاز: ${achievedPct.toStringAsFixed(1)}%',
+                  style: TextStyle(fontWeight: FontWeight.bold, color: color, fontSize: 14),
+                ),
+                Text(
+                  target > 0
+                      ? 'المتبقي للهدف: ${remaining.toStringAsFixed(2)} \$'
+                      : 'لم تُسجَّل فواتير لقراءات هذا الشهر بعد',
+                  style: TextStyle(fontSize: 12, color: Colors.grey[700]),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildComparisonCard() {
     final current = (_stats!['monthCollected'] as num?)?.toDouble() ?? 0;
     final last = (_stats!['lastMonthCollected'] as num?)?.toDouble() ?? 0;
@@ -189,21 +271,36 @@ class _ZoneDashboardHomeState extends State<ZoneDashboardHome> {
 
   Widget _buildExpenseCard() {
     final total = _toDouble(_expenseSummary!['total_expenses']);
+    final general = _toDouble(_expenseSummary!['general_total']);
+    final generator = _toDouble(_expenseSummary!['generator_total']);
     return Card(
       color: Colors.orange.shade50,
       margin: const EdgeInsets.only(bottom: 16),
       child: Padding(
         padding: const EdgeInsets.all(16),
-        child: Row(children: [
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           const Icon(Icons.build, color: Colors.orange, size: 32),
           const SizedBox(width: 12),
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('إجمالي مصاريف ${_monthYearLabel()}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
             const SizedBox(height: 4),
             Text('\$${total.toStringAsFixed(2)}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.orange)),
+            const SizedBox(height: 8),
+            _expenseLine('مصاريف عامة', general),
+            _expenseLine('مصاريف المولدات', generator),
           ])),
         ]),
       ),
+    );
+  }
+
+  Widget _expenseLine(String label, double amount) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Text(label, style: TextStyle(fontSize: 13, color: Colors.grey[800])),
+        Text('\$${amount.toStringAsFixed(2)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+      ]),
     );
   }
 

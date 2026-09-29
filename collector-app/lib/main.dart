@@ -1,12 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'services/auth_service.dart';
+import 'services/sync_service.dart';
 import 'screens/login_screen.dart';
 import 'screens/dashboard_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await GoogleFonts.pendingFonts([GoogleFonts.notoSansArabic()]);
+  // Open the local store and start listening for connectivity so queued field data can drain.
+  await SyncService.instance.start();
   runApp(const MyApp());
 }
 

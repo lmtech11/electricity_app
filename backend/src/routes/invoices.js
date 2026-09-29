@@ -1,18 +1,27 @@
 const express = require('express');
 const { getDb } = require('../database');
-const { auth } = require('../middleware/auth');
+const { auth, adminOnly } = require('../middleware/auth');
+const { getOfficeId, recordCollection, toNum } = require('../lib/collections');
+const { normalizeReadingDate } = require('../utils/date');
 
 const router = express.Router();
 
 router.get('/', auth, (req, res) => {
   try {
     const db = getDb();
-    const { month, year, collector_id, status, subscriber_id, zone, neighborhood } = req.query;
+    const { month, year, collector_id, status, subscriber_id, zone, neighborhood, issued } = req.query;
     let where = ' WHERE 1=1';
     let summaryWhere = ' WHERE 1=1';
     const params = [];
     const summaryParams = [];
     const add = (clause, val) => { where += clause; params.push(val); summaryWhere += clause; summaryParams.push(val); };
+    // Collectors only see invoices released by the admin (issued=1). Admins can filter with ?issued=
+    if (req.user.role === 'collector') {
+      where += ' AND i.issued = 1';
+      summaryWhere += ' AND i.issued = 1';
+    } else if (issued === '0' || issued === '1') {
+      add(' AND i.issued = ?', issued);
+    }
     if (month) add(' AND r.month = ?', month);
     if (year) add(' AND r.year = ?', year);
     if (collector_id) add(' AND r.collector_id = ?', collector_id);
@@ -23,7 +32,10 @@ router.get('/', auth, (req, res) => {
       if (hoods.length > 0) {
         const col = "substr(coalesce(s.neighborhood, s.meter_number, ''), 1, instr(coalesce(s.neighborhood, s.meter_number, ''), '/') - 1)";
         const clause = hoods.length === 1 ? ` AND ${col} = ?` : ` AND ${col} IN (${hoods.map(() => '?').join(',')})`;
-        add(clause, ...hoods.length === 1 ? [hoods[0]] : hoods);
+        where += clause;
+        params.push(...hoods);
+        summaryWhere += clause;
+        summaryParams.push(...hoods);
       }
     }
     if (status) {
@@ -40,7 +52,48 @@ router.get('/', auth, (req, res) => {
       unpaid: db.get(`SELECT COUNT(*) as count, COALESCE(SUM(i.total), 0) as total${from}${summaryWhere} AND i.status = 'debt'`, summaryParams),
     };
 
-    const invoices = db.all(`SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, u.name as collector_name, r.month, r.year, r.old_reading, r.new_reading, r.consumption, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount${from}${where} ORDER BY i.id DESC`, params);
+    const invoices = db.all(`SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.neighborhood, s.phone as subscriber_phone, s.is_active, s.installation_value, s.installation_paid, u.name as collector_name, r.month, r.year, r.old_reading, r.new_reading, r.consumption, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount${from}${where} ORDER BY i.id DESC`, params);
+
+    if (req.query.debtors === 'true' || req.query.debtors === '1') {
+      const hoods = (neighborhood || '').split(',').map(h => h.trim()).filter(Boolean);
+      const hoodWhere = hoods.length > 0 ? (() => {
+        const col = "substr(coalesce(s.neighborhood, s.meter_number, ''), 1, instr(coalesce(s.neighborhood, s.meter_number, ''), '/') - 1)";
+        return hoods.length === 1 ? ` AND ${col} = ?` : ` AND ${col} IN (${hoods.map(() => '?').join(',')})`;
+      })() : '';
+      const debtorsRaw = db.all(`
+        SELECT s.id as subscriber_id, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.is_active,
+          (SELECT COALESCE(SUM(d.amount), 0) FROM debts d WHERE d.subscriber_id = s.id AND d.settled = 0) as debt_total
+        FROM subscribers s
+        WHERE s.zone = ? AND s.is_active = 0
+          AND s.id IN (SELECT DISTINCT subscriber_id FROM debts WHERE settled = 0)
+          ${hoodWhere}
+        ORDER BY s.name
+      `, [zone, ...hoods.length === 1 ? [hoods[0]] : hoods]);
+      const debtors = [];
+      for (const d of debtorsRaw) {
+        const debtTotal = typeof d.debt_total === 'number' ? d.debt_total : 0;
+        if (debtTotal <= 0) continue;
+        debtors.push({
+          subscriber_id: d.subscriber_id,
+          subscriber_name: d.subscriber_name,
+          zone: d.zone,
+          ampere: d.ampere,
+          meter_number: d.meter_number || '',
+          is_active: d.is_active,
+          total: debtTotal,
+          paid: 0,
+          remaining: debtTotal,
+          status: 'debt',
+          month: month ? parseInt(month, 10) : null,
+          year: year ? parseInt(year, 10) : null,
+          is_frozen: 1,
+          is_debt_only: 1,
+          debt_total: debtTotal,
+        });
+      }
+      const debtSum = debtors.reduce((sum, d) => sum + d.debt_total, 0);
+      return res.json({ summary: { debtors: { count: debtors.length, total: debtSum } }, invoices: debtors });
+    }
 
     res.json({ summary, invoices });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
@@ -53,6 +106,7 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
     if (!month || !year) return res.status(400).json({ error: 'الشهر والسنة مطلوبان' });
     const invoice = db.get(`
       SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.address,
+             s.installation_value, s.installation_paid,
              r.old_reading, r.new_reading, r.consumption, r.month, r.year, r.amount_due
       FROM invoices i
       JOIN subscribers s ON i.subscriber_id = s.id
@@ -61,6 +115,10 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
       ORDER BY i.id DESC LIMIT 1
     `, [req.params.subscriberId, month, year]);
     if (!invoice) return res.json({ exists: false });
+    // Collectors may only collect invoices the admin has issued
+    if (req.user.role === 'collector' && (!invoice.issued || invoice.issued !== 1)) {
+      return res.json({ exists: false });
+    }
     const ampereLabel = (() => {
       const v = invoice.ampere;
       if (typeof v === 'number') return Math.round(v) + 'A';
@@ -88,6 +146,7 @@ router.get('/:id', auth, (req, res) => {
   try {
     const db = getDb();
     const invoice = db.get(`SELECT i.*, s.name as subscriber_name, s.address, s.zone, s.ampere, s.monthly_rate,
+      s.installation_value, s.installation_paid,
       u.name as collector_name, r.old_reading, r.new_reading, r.consumption, r.month, r.year, r.date as reading_date, r.photo_uri, r.amount_due
       FROM invoices i JOIN subscribers s ON i.subscriber_id = s.id
       JOIN readings r ON i.reading_id = r.id
@@ -143,7 +202,7 @@ router.post('/', auth, (req, res) => {
     const invoiceNumber = nextNum ? nextNum.next : 1;
 
     const id = db.insert(
-      'INSERT INTO invoices (reading_id, subscriber_id, total, paid, remaining, status, invoice_number) VALUES (?, ?, ?, 0, ?, ?, ?)',
+      'INSERT INTO invoices (reading_id, subscriber_id, total, paid, remaining, status, invoice_number, issued) VALUES (?, ?, ?, 0, ?, ?, ?, 0)',
       [reading_id, subscriber_id, total, total, 'debt', invoiceNumber]
     );
     db.run('UPDATE invoices SET original_amount = ? WHERE id = ?', [total, id]);
@@ -246,7 +305,7 @@ router.post('/generate-batch', auth, (req, res) => {
       const invoiceNumber = nextNum ? nextNum.next : 1;
 
       const id = db.insert(
-        'INSERT INTO invoices (reading_id, subscriber_id, total, paid, remaining, status, invoice_number) VALUES (?, ?, ?, 0, ?, ?, ?)',
+        'INSERT INTO invoices (reading_id, subscriber_id, total, paid, remaining, status, invoice_number, issued) VALUES (?, ?, ?, 0, ?, ?, ?, 0)',
         [reading.id, reading.subscriber_id, finalAmount, finalAmount, 'debt', invoiceNumber]
       );
       db.run('UPDATE invoices SET original_amount = ? WHERE id = ?', [amountDue, id]);
@@ -264,6 +323,34 @@ router.post('/generate-batch', auth, (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// "إصدار الفواتير": flip draft invoices (issued=0) for a zone+month+year to issued=1 so they
+// become visible to collectors. Admin-only action.
+router.post('/issue-batch', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { zone, month, year } = req.body;
+    if (!zone || !month || !year) return res.status(400).json({ error: 'المنطقة والشهر والسنة مطلوبون' });
+
+    const draft = db.get(`
+      SELECT COUNT(*) as n FROM invoices i
+      JOIN readings r ON i.reading_id = r.id
+      JOIN subscribers s ON i.subscriber_id = s.id
+      WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.issued = 0
+    `, [zone, month, year]);
+
+    db.run(`
+      UPDATE invoices SET issued = 1 WHERE id IN (
+        SELECT i.id FROM invoices i
+        JOIN readings r ON i.reading_id = r.id
+        JOIN subscribers s ON i.subscriber_id = s.id
+        WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.issued = 0
+      )
+    `, [zone, month, year]);
+
+    res.json({ success: true, issued: draft ? draft.n : 0 });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 router.post('/:id/mark-printed', auth, (req, res) => {
   try {
     const db = getDb();
@@ -273,6 +360,213 @@ router.post('/:id/mark-printed', auth, (req, res) => {
     db.run('UPDATE invoices SET printed = 1, printed_at = ? WHERE id = ?', [now, req.params.id]);
     res.json({ success: true, printed_at: now });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+/**
+ * The admin closes a receipt from the invoices screen.
+ *
+ * The money is booked to the office account ("المكتب") so it shows up in the collectors list with
+ * its own balance and a تسوية button, exactly like a collector's collections. Any unpaid remainder
+ * is carried into debts the same way a collector collection is, so the two paths agree.
+ */
+router.post('/:id/close', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const id = req.params.id;
+    const invoice = db.get(
+      `SELECT i.*, r.month, r.year, r.subscriber_id as reading_subscriber
+       FROM invoices i LEFT JOIN readings r ON i.reading_id = r.id WHERE i.id = ?`, [id]);
+    if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+
+    const due = Math.max(0, toNum(invoice.total) - toNum(invoice.paid));
+    // Default to closing the invoice in full; an explicit amount allows a partial receipt.
+    const requested = req.body.amount === undefined ? due : Number(req.body.amount);
+    if (isNaN(requested) || requested < 0) return res.status(400).json({ error: 'المبلغ غير صالح' });
+    if (requested > due + 0.005) {
+      return res.status(400).json({ error: 'المبلغ أكبر من المتبقي على الفاتورة' });
+    }
+    if (due <= 0) return res.status(400).json({ error: 'الفاتورة مسددة بالكامل' });
+
+    const amount = requested > 0 ? requested : due;
+    const newPaid = toNum(invoice.paid) + amount;
+    const newRemaining = Math.max(0, toNum(invoice.total) - newPaid);
+    const status = newRemaining <= 0 ? 'paid' : 'partial';
+    db.run('UPDATE invoices SET paid = ?, remaining = ?, status = ? WHERE id = ?', [newPaid, newRemaining, status, id]);
+
+    const m = invoice.month, y = invoice.year;
+    if (newRemaining > 0) {
+      const existing = db.get(
+        'SELECT id FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
+        [invoice.subscriber_id, m, y]);
+      if (existing) db.run('UPDATE debts SET amount = ? WHERE id = ?', [newRemaining, existing.id]);
+      else db.insert('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
+        [invoice.subscriber_id, newRemaining, m, y]);
+    } else {
+      db.run('UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
+        [invoice.subscriber_id, m, y]);
+    }
+
+    const officeId = getOfficeId(db);
+    recordCollection(db, {
+      invoiceId: id,
+      subscriberId: invoice.subscriber_id,
+      collectorId: officeId,
+      amount,
+      source: 'admin',
+      note: req.body.note || 'إغلاق من الإدارة',
+    });
+
+    res.json({
+      success: true,
+      invoice_id: id,
+      amount,
+      total: toNum(invoice.total),
+      paid: newPaid,
+      remaining: newRemaining,
+      status,
+      collector_id: officeId,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+/**
+ * "فواتير خاصة": a one-off invoice that deliberately ignores the pricing table.
+ *
+ * The admin picks a subscriber, types the meter reading, then sets the monthly subscription and
+ * the kWh rate for this invoice only. The resulting invoice carries its own prices so a later
+ * settings change never rewrites it.
+ */
+router.post('/special', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const {
+      subscriber_id, month, year, old_reading, new_reading,
+      subscription, kwh_rate, paid, notes,
+    } = req.body;
+    if (!subscriber_id || !month || !year) {
+      return res.status(400).json({ error: 'المشترك والشهر والسنة مطلوبة' });
+    }
+    const subRate = Number(subscription);
+    const rate = kwh_rate === undefined || kwh_rate === null || kwh_rate === '' ? 0 : Number(kwh_rate);
+    if (isNaN(subRate) || subRate < 0) return res.status(400).json({ error: 'الاشتراك الشهري غير صالح' });
+    if (isNaN(rate) || rate < 0) return res.status(400).json({ error: 'سعر الكيلوواط غير صالح' });
+    if (subRate === 0 && rate === 0) {
+      return res.status(400).json({ error: 'يجب إدخال الاشتراك الشهري أو سعر الكيلوواط' });
+    }
+
+    const subscriber = db.get('SELECT * FROM subscribers WHERE id = ?', [subscriber_id]);
+    if (!subscriber) return res.status(404).json({ error: 'المشترك غير موجود' });
+
+    const m = parseInt(month, 10);
+    const y = parseInt(year, 10);
+
+    const oldNum = old_reading === undefined || old_reading === null || old_reading === '' ? null : Number(old_reading);
+    const newNum = Number(new_reading);
+    if (isNaN(newNum) || newNum < 0) return res.status(400).json({ error: 'القراءة الجديدة غير صالحة' });
+    if (oldNum !== null && (isNaN(oldNum) || oldNum < 0)) return res.status(400).json({ error: 'القراءة القديمة غير صالحة' });
+    const startNum = oldNum !== null ? oldNum : toNum(subscriber.initial_reading);
+    if (newNum < startNum) return res.status(400).json({ error: 'القراءة الجديدة أقل من القراءة القديمة' });
+    const consumption = newNum - startNum;
+    const amount = Math.round((subRate + consumption * rate) * 100) / 100;
+
+    // Reuse the subscriber's period reading when one exists so the invoice links to the normal
+    // statement; otherwise record a dedicated reading for this special invoice.
+    let readingId = db.get(
+      'SELECT id FROM readings WHERE subscriber_id = ? AND month = ? AND year = ?',
+      [subscriber_id, m, y])?.id;
+    if (readingId) {
+      // Keep the stored reading in step with the numbers the admin actually entered.
+      db.run(
+        'UPDATE readings SET old_reading = ?, new_reading = ?, consumption = ?, amount_due = ? WHERE id = ?',
+        [startNum, newNum, consumption, amount, readingId]);
+    } else {
+      readingId = db.insert(
+        `INSERT INTO readings (subscriber_id, collector_id, old_reading, new_reading, consumption, amount_due, month, year, date, photo_uri, client_op_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        [subscriber_id, null, startNum, newNum, consumption, amount, m, y,
+         normalizeReadingDate(null, m, y)]);
+    }
+
+    const existing = db.get(
+      'SELECT id, total, paid FROM invoices WHERE reading_id = ? AND subscriber_id = ? AND COALESCE(is_special, 0) = 1',
+      [readingId, subscriber_id]);
+    const numberRow = db.get('SELECT COALESCE(MAX(invoice_number), 0) + 1 as n FROM invoices');
+    const isPaid = paid === true || paid === 1 || paid === '1' || paid === 'true';
+    // Only ever re-price an existing special invoice. A normal invoice for the same period must
+    // keep its settings-based price, so it is left completely alone.
+    const priorPaid = existing ? Number(existing.paid || 0) : 0;
+
+    let invoiceId;
+    let newlyCollected = false;
+    if (existing) {
+      invoiceId = existing.id;
+      // Money already collected is never reduced, even if the new price is lower. The excess
+      // simply leaves nothing outstanding instead of being written off.
+      const remainingAmt = Math.max(amount - priorPaid, 0);
+      const status = remainingAmt <= 0.005 ? 'paid' : (priorPaid > 0 ? 'partial' : 'debt');
+      newlyCollected = isPaid && amount > priorPaid + 0.005;
+      db.run(
+        `UPDATE invoices SET total = ?, original_amount = ?, paid = ?, remaining = ?, status = ?,
+           special_subscription = ?, special_kwh_rate = ?, issued = 1
+         WHERE id = ?`,
+        [amount, amount, priorPaid, remainingAmt, status, subRate, rate, invoiceId]);
+    } else {
+      invoiceId = db.insert(
+        `INSERT INTO invoices (reading_id, subscriber_id, total, paid, remaining, status, invoice_number, original_amount, issued, is_special, special_subscription, special_kwh_rate)
+         VALUES (?, ?, ?, 0, ?, ?, ?, ?, 1, 1, ?, ?)`,
+        [readingId, subscriber_id, amount, amount, 'debt', numberRow.n, amount, subRate, rate]);
+      newlyCollected = isPaid;
+    }
+
+    let officeId = null;
+    if (newlyCollected) {
+      const delta = amount - priorPaid;
+      db.run('UPDATE invoices SET paid = ?, remaining = 0, status = ? WHERE id = ?', [amount, 'paid', invoiceId]);
+      officeId = getOfficeId(db);
+      recordCollection(db, {
+        invoiceId,
+        subscriberId: subscriber_id,
+        collectorId: officeId,
+        amount: delta,
+        source: 'special',
+        note: notes || 'فاتورة خاصة',
+      });
+    }
+
+    res.json({
+      success: true,
+      invoice_id: invoiceId,
+      reading_id: readingId,
+      consumption,
+      subscription: subRate,
+      kwh_rate: rate,
+      amount,
+      paid: isPaid,
+      collector_id: officeId,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Special invoices, listed for the "فواتير خاصة" tab.
+router.get('/special/list', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { month, year, zone } = req.query;
+    let where = 'WHERE COALESCE(i.is_special, 0) = 1';
+    const params = [];
+    if (month && year) { where += ' AND r.month = ? AND r.year = ?'; params.push(parseInt(month, 10), parseInt(year, 10)); }
+    if (zone) { where += ' AND s.zone = ?'; params.push(zone); }
+    const rows = db.all(
+      `SELECT i.*, s.name as subscriber_name, s.zone, s.meter_number, s.neighborhood, s.ampere, s.phone,
+              r.month, r.year, r.date as reading_date, r.old_reading, r.new_reading, r.consumption
+       FROM invoices i
+       JOIN subscribers s ON i.subscriber_id = s.id
+       LEFT JOIN readings r ON i.reading_id = r.id
+       ${where}
+       ORDER BY i.id DESC`,
+      params);
+    res.json(rows);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 module.exports = router;

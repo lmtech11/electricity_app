@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
+const { replayOf, rememberOp } = require('../lib/idempotency');
 
 const router = express.Router();
 
@@ -14,7 +15,7 @@ router.get('/', auth, (req, res) => {
     const currentMonth = ln.getMonth() + 1;
     const currentYear = ln.getFullYear();
 
-    let sql = `SELECT d.*, s.name as subscriber_name, s.zone, u.name as collector_name
+    let sql = `SELECT d.*, s.name as subscriber_name, s.zone, s.neighborhood, s.is_active, u.name as collector_name
       FROM debts d
       JOIN subscribers s ON d.subscriber_id = s.id
       LEFT JOIN users u ON s.collector_id = u.id
@@ -49,6 +50,85 @@ router.get('/', auth, (req, res) => {
     }, 0);
 
     res.json({ debts, total: totalDebt, totalAccumulated });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+router.post('/', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { subscriber_id, amount, note } = req.body;
+    if (!subscriber_id) return res.status(400).json({ error: 'المشترك مطلوب' });
+    const amt = Number(amount);
+    if (isNaN(amt) || amt <= 0) return res.status(400).json({ error: 'المبلغ غير صالح' });
+    const sub = db.get('SELECT id FROM subscribers WHERE id = ?', [subscriber_id]);
+    if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
+
+    const now = new Date();
+    const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+    const ln = new Date(utc + 3 * 3600000);
+
+    const id = db.insert(
+      'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, note) VALUES (?, ?, 0, ?, ?, ?)',
+      [subscriber_id, amt, ln.getMonth() + 1, ln.getFullYear(), note ? String(note).trim() : '']
+    );
+    res.json({ id, message: 'تمت إضافة الدين' });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+router.get('/subscriber/:subscriberId', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const subId = Number(req.params.subscriberId);
+    const debts = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 ORDER BY id DESC', [subId]);
+    const total = debts.reduce((sum, d) => sum + d.amount, 0);
+    const paidRow = db.get('SELECT COALESCE(SUM(amount), 0) as paid FROM debt_settlements WHERE subscriber_id = ?', [subId]);
+    const paid = paidRow ? Number(paidRow.paid) : 0;
+    res.json({ debts, total, paid });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+router.post('/subscriber/:subscriberId/settle', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const subId = Number(req.params.subscriberId);
+    const amount = req.body.amount === undefined ? null : Number(req.body.amount);
+    const clientOpId = req.body.client_op_id;
+    const priorSettle = replayOf(clientOpId);
+    if (priorSettle) return res.json({ ...priorSettle, already_exists: true });
+
+    const openDebts = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 ORDER BY original_year, original_month, id', [subId]);
+    if (openDebts.length === 0) return res.json({ message: 'لا توجد ديون مستحقة', paid: 0, total: 0, remaining: 0 });
+
+    const total = openDebts.reduce((sum, d) => sum + Number(d.amount), 0);
+    if (amount !== null && (isNaN(amount) || amount <= 0)) return res.status(400).json({ error: 'المبلغ غير صالح' });
+
+    let toPay = amount === null ? total : Math.min(amount, total);
+    let paid = 0;
+
+    for (const debt of openDebts) {
+      if (toPay <= 0) break;
+      const debtAmount = Number(debt.amount);
+      const pay = Math.min(toPay, debtAmount);
+      toPay -= pay;
+      paid += pay;
+
+      if (pay >= debtAmount) {
+        db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, subId, debtAmount]);
+        db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
+      } else {
+        const remainder = debtAmount - pay;
+        db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, subId, pay]);
+        db.run('UPDATE debts SET amount = ?, settled = 1 WHERE id = ?', [pay, debt.id]);
+        db.insert(
+          'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, parent_debt_id) VALUES (?, ?, 0, ?, ?, ?)',
+          [subId, remainder, debt.original_month, debt.original_year, debt.id]
+        );
+      }
+    }
+
+    const settleResult = { message: amount === null || amount >= total ? 'تم تسوية الدين بالكامل' : 'تم دفع جزء من الدين', paid, total, remaining: total - paid };
+    rememberOp(clientOpId, 'debts_settle', req.user.id, settleResult);
+    res.json(settleResult);
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 

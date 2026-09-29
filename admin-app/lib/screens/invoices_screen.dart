@@ -24,6 +24,8 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
   List<dynamic> _collectors = [];
   int? _selectedCollectorId;
   List<dynamic> _zones = [];
+  List<String> _neighborhoods = [];
+  String? _selectedNeighborhood;
 
   @override
   void initState() {
@@ -36,7 +38,14 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
   Future<void> _loadZones() async {
     try {
       final data = await ApiService.getZonesSummary();
-      if (mounted) setState(() => _zones = data['zones'] as List<dynamic>? ?? []);
+      final zones = data['zones'] as List<dynamic>? ?? [];
+      if (mounted) setState(() => _zones = zones);
+      final hoods = <String>{};
+      for (final z in zones) {
+        if (z['name'] == null) continue;
+        try { hoods.addAll(await ApiService.getNeighborhoods(z['name'].toString())); } catch (_) {}
+      }
+      if (mounted) setState(() { _neighborhoods = hoods.toList()..sort(); });
     } catch (_) {}
   }
 
@@ -56,6 +65,7 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         month: _filterMonth?.toString(),
         year: _filterYear.toString(),
         collectorId: _selectedCollectorId?.toString(),
+        neighborhood: _selectedNeighborhood,
       );
       if (mounted) setState(() {
         _summary = data['summary'] as Map<String, dynamic>?;
@@ -419,14 +429,40 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
   }
 
   Widget _buildFilterRow() {
-    return Row(children: [
-      Expanded(flex: 3, child: MonthYearFilter(
+    return Column(children: [
+      SizedBox(width: double.infinity, child: MonthYearFilter(
         initialMonth: _filterMonth, initialYear: _filterYear,
         onChanged: (m, y) { _filterMonth = m; _filterYear = y; _load(); },
       )),
-      const SizedBox(width: 8),
-      Expanded(flex: 2, child: _buildCollectorDropdown()),
+      const SizedBox(height: 8),
+      Row(children: [
+        Expanded(flex: 2, child: _buildCollectorDropdown()),
+        const SizedBox(width: 8),
+        Expanded(flex: 2, child: _buildNeighborhoodDropdown()),
+      ]),
     ]);
+  }
+
+  Widget _buildNeighborhoodDropdown() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade400), borderRadius: BorderRadius.circular(4)),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String?>(
+          isExpanded: true,
+          value: _selectedNeighborhood,
+          hint: const Text('الحي', style: TextStyle(fontSize: 13)),
+          items: [
+            DropdownMenuItem<String?>(value: null, child: Text('كل الأحياء', style: TextStyle(fontSize: 13, color: Colors.grey[600]))),
+            ..._neighborhoods.map((n) => DropdownMenuItem<String?>(
+              value: n,
+              child: Text(n, style: const TextStyle(fontSize: 13)),
+            )),
+          ],
+          onChanged: (v) { setState(() { _selectedNeighborhood = v; }); _load(); },
+        ),
+      ),
+    );
   }
 
   Widget _buildCollectorDropdown() {

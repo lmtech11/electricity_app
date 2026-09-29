@@ -4,6 +4,7 @@ const path = require('path');
 const { initDatabase } = require('./database');
 
 const authRoutes = require('./routes/auth');
+const { compressJson } = require('./middleware/compress');
 const userRoutes = require('./routes/users');
 const subscriberRoutes = require('./routes/subscribers');
 const readingRoutes = require('./routes/readings');
@@ -19,6 +20,7 @@ const generatorRoutes = require('./routes/generators');
 const generalExpenseRoutes = require('./routes/general_expenses');
 const annualSubscriberRoutes = require('./routes/annual_subscribers');
 const annualReportRoutes = require('./routes/annual_report');
+const annualEntryRoutes = require('./routes/annual_entries');
 const exchangeRateRoutes = require('./routes/exchange_rate');
 
 async function main() {
@@ -104,6 +106,10 @@ async function main() {
     next();
   });
 
+  // Gzip the large list payloads (see middleware/compress.js for why this matters here).
+  // Registered after the content-type header so res.json() is the express implementation.
+  app.use('/api', compressJson);
+
   // Log every API request
   app.use('/api', (req, res, next) => {
     console.log(`${req.method} ${req.originalUrl}`);
@@ -133,6 +139,7 @@ async function main() {
   app.use('/api/general-expenses', generalExpenseRoutes);
   app.use('/api/annual-subscribers', annualSubscriberRoutes);
   app.use('/api/annual-report', annualReportRoutes);
+  app.use('/api/annual-entries', annualEntryRoutes);
   app.use('/api/exchange-rate', exchangeRateRoutes);
 
   // 404 handler - always return JSON

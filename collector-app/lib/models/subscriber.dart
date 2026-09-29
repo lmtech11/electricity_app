@@ -13,6 +13,7 @@ class Subscriber {
   final double? debtTotal;
   final String meterNumber;
   final String neighborhood;
+  final String phone;
   final Map<String, dynamic>? lastReading;
   final double initialReading;
 
@@ -20,7 +21,7 @@ class Subscriber {
     required this.id, required this.name, this.address, this.zone, this.zoneId,
     required this.ampere, required this.monthlyRate, this.collectorId, this.collectorName,
     this.isActive = 1, this.hasReadingThisMonth = false, this.debtTotal, this.lastReading,
-    this.initialReading = 0, this.meterNumber = '', this.neighborhood = '',
+    this.initialReading = 0, this.meterNumber = '', this.neighborhood = '', this.phone = '',
   });
 
   factory Subscriber.fromJson(Map<String, dynamic> json) => Subscriber(
@@ -33,6 +34,7 @@ class Subscriber {
     debtTotal: json['debtTotal']?.toDouble(), lastReading: json['lastReading'],
     meterNumber: json['meter_number'] ?? '',
     neighborhood: json['neighborhood'] ?? '',
+    phone: json['phone'] ?? '',
     initialReading: (json['initial_reading'] ?? 0).toDouble(),
   );
 

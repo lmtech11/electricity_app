@@ -64,7 +64,7 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
             content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
               TextField(controller: nameCtl, decoration: const InputDecoration(labelText: 'الاسم *', border: OutlineInputBorder())),
               const SizedBox(height: 12),
-              TextField(controller: phoneCtl, decoration: const InputDecoration(labelText: 'رقم الهاتف *', border: OutlineInputBorder()), keyboardType: TextInputType.phone),
+              TextField(controller: phoneCtl, decoration: const InputDecoration(labelText: 'رقم الهاتف *', border: OutlineInputBorder()), keyboardType: TextInputType.phone, textDirection: TextDirection.ltr, textAlign: TextAlign.left),
               const SizedBox(height: 12),
               TextField(controller: passCtl, decoration: InputDecoration(labelText: existing != null ? 'كلمة المرور (اترك فارغاً)' : 'كلمة المرور *', border: const OutlineInputBorder()), obscureText: true),
               const SizedBox(height: 12),
@@ -174,10 +174,17 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
   }
 
   Widget _buildCollectorCard(dynamic c) {
-    final monthCollected = (c['monthCollected'] as num?) ?? (c['collected'] as num?) ?? 0;
-    final subs = (c['subscribers'] as List<dynamic>?) ?? [];
-    final displaySubs = subs.take(5).toList();
-    final remaining = subs.length - 5;
+    final isOffice = (c['is_office'] == 1) || (c['is_office'] == true) || (c['name'] == 'المكتب');
+    final monthCollected = (c['monthCollected'] as num?) ?? 0;
+    // Balance comes straight from the list endpoint, so it is still correct even if the
+    // per-collector stats call fails.
+    final balance = (c['balance'] as num?)?.toDouble() ?? 0.0;
+    final collectedTotal = (c['collectedTotal'] as num?) ?? (c['collected_total'] as num?) ?? 0;
+    final receivedTotal = (c['receivedTotal'] as num?) ?? 0;
+    // Receipts this account actually closed, instead of the readings it happened to take.
+    final receipts = (c['receipts'] as List<dynamic>?) ?? const <dynamic>[];
+    final display = receipts.take(5).toList();
+    final remaining = receipts.length - 5;
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -188,29 +195,69 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Row(children: [
-                CircleAvatar(backgroundColor: Colors.blue.shade100, child: Icon(Icons.person, color: Colors.blue.shade700)),
+                CircleAvatar(
+                  backgroundColor: isOffice ? Colors.amber.shade100 : Colors.blue.shade100,
+                  child: Icon(isOffice ? Icons.business : Icons.person,
+                      color: isOffice ? Colors.amber.shade800 : Colors.blue.shade700),
+                ),
                 const SizedBox(width: 12),
                 Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(c['name'] ?? '', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                  Text([c['zone'] ?? c['collector_zone'] ?? '', if ((c['neighborhood'] ?? '').toString().isNotEmpty) 'حي ${c['neighborhood']}'].join(' | '), style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+                  Row(children: [
+                    Flexible(child: Text(c['name'] ?? '', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+                    if (isOffice) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(color: Colors.amber.shade100, borderRadius: BorderRadius.circular(4)),
+                        child: Text('المكتب', style: TextStyle(fontSize: 11, color: Colors.amber.shade900)),
+                      ),
+                    ],
+                  ]),
+                  Text(
+                    isOffice
+                        ? 'كل ما يغلقه الإدارة من سندات'
+                        : [c['zone'] ?? c['collector_zone'] ?? '', if ((c['neighborhood'] ?? '').toString().isNotEmpty) 'حي ${c['neighborhood']}'].join(' | '),
+                    style: TextStyle(color: Colors.grey[600], fontSize: 13),
+                  ),
                 ])),
-                Text('\$${monthCollected.toStringAsFixed(0)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.green)),
+                Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  Text('جبى من هذا الشهر', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
+                  Text('\$${monthCollected.toStringAsFixed(0)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.green)),
+                ]),
               ]),
-              if (displaySubs.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              // The account summary every collector now has.
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Colors.grey[50],
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.grey[200]!),
+                ),
+                child: Row(children: [
+                  _accountStat('الرصيد الحالي', balance, balance > 0 ? Colors.red : Colors.green),
+                  _accountStat('إجمالي المحصّل', collectedTotal, Colors.blueGrey),
+                  _accountStat('المستلم منه', receivedTotal, Colors.orange),
+                ]),
+              ),
+              if (display.isNotEmpty) ...[
                 const SizedBox(height: 12),
-                Text('جبى من هذا الشهر:', style: TextStyle(fontSize: 13, color: Colors.grey[700])),
+                Text('السندات التي أغلقها:', style: TextStyle(fontSize: 13, color: Colors.grey[700])),
                 const SizedBox(height: 4),
-                ...displaySubs.map((s) => Padding(
+                ...display.map((s) => Padding(
                   padding: const EdgeInsets.symmetric(vertical: 1),
                   child: Row(children: [
                     _statusIcon(s['status'] as String?),
                     const SizedBox(width: 4),
-                    Expanded(child: Text(s['name'] ?? '', style: const TextStyle(fontSize: 13))),
-                    Text('\$${((s['amount_paid'] as num?) ?? 0).toStringAsFixed(0)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                    Expanded(child: Text('${s['subscriber_name'] ?? ''}${s['meter_number'] != null ? '  (${s['meter_number']})' : ''}', style: const TextStyle(fontSize: 13))),
+                    Text('\$${((s['amount'] as num?) ?? 0).toStringAsFixed(0)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
                   ]),
                 )),
                 if (remaining > 0)
                   Padding(padding: const EdgeInsets.only(top: 2), child: Text('و$remaining آخرين...', style: TextStyle(color: Colors.grey[500], fontSize: 12, fontStyle: FontStyle.italic))),
+              ] else ...[
+                const SizedBox(height: 10),
+                Text('لا توجد سندات مغلقة في هذا الشهر', style: TextStyle(color: Colors.grey[500], fontSize: 12, fontStyle: FontStyle.italic)),
               ],
             ]),
           ),
@@ -218,25 +265,34 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
         Padding(
           padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
           child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            IconButton(
-              icon: const Icon(Icons.edit, size: 20, color: Color(0xFF0D47A1)),
-              onPressed: () => _showCollectorForm(c),
-              tooltip: 'تعديل',
+            if (!isOffice)
+              IconButton(
+                icon: const Icon(Icons.edit, size: 20, color: Color(0xFF0D47A1)),
+                onPressed: () => _showCollectorForm(c),
+                tooltip: 'تعديل',
+              ),
+            // تسوية is available for every account, the office included.
+            TextButton.icon(
+              onPressed: () => _showSettleDialog(c, balance),
+              icon: const Icon(Icons.done_all, size: 18),
+              label: const Text('تسوية'),
+              style: TextButton.styleFrom(foregroundColor: Colors.green.shade700),
             ),
-            IconButton(
-              icon: const Icon(Icons.delete, size: 20, color: Colors.red),
-              onPressed: () async {
-                final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
-                  title: const Text('حذف جابي'),
-                  content: Text('هل أنت متأكد من حذف ${c['name']}؟'),
-                  actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')), ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف'))],
-                )));
-                if (confirm == true) {
-                  try { await ApiService.deleteUser(c['id']); _load(); }
-                  catch (e) {
-                    final msg = e.toString().replaceFirst('Exception: ', '');
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), backgroundColor: Colors.red));
-                  }
+            if (!isOffice)
+              IconButton(
+                icon: const Icon(Icons.delete, size: 20, color: Colors.red),
+                onPressed: () async {
+                  final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
+                    title: const Text('حذف جابي'),
+                    content: Text('هل أنت متأكد من حذف ${c['name']}؟'),
+                    actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')), ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف'))],
+                  )));
+                  if (confirm == true) {
+                    try { await ApiService.deleteUser(c['id']); _load(); }
+                    catch (e) {
+                      final msg = e.toString().replaceFirst('Exception: ', '');
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), backgroundColor: Colors.red));
+                    }
                 }
               },
               tooltip: 'حذف',
@@ -253,6 +309,68 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
       case 'partial': return const Icon(Icons.adjust, size: 16, color: Colors.orange);
       case 'debt': return const Icon(Icons.cancel, size: 16, color: Colors.red);
       default: return const Icon(Icons.help_outline, size: 16, color: Colors.grey);
+    }
+  }
+
+  Widget _accountStat(String label, num value, Color color) {
+    return Expanded(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.center, children: [
+        Text(label, style: const TextStyle(fontSize: 11, color: Colors.black54)),
+        Text('\$${value.toStringAsFixed(2)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
+      ]),
+    );
+  }
+
+  /// تسوية: the admin records money received from a collector (or from the office). Leaving the
+  /// amount blank settles the whole outstanding balance.
+  Future<void> _showSettleDialog(dynamic c, double balance) async {
+    final name = (c['name'] ?? '').toString();
+    final amountCtl = TextEditingController();
+    final noteCtl = TextEditingController();
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: Text('تسوية رصيد $name'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('الرصيد الحالي: \$${balance.toStringAsFixed(2)}', style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: amountCtl,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: InputDecoration(labelText: 'المبلغ المستلم (اتركه فارغاً لتسوية الكل)', border: const OutlineInputBorder()),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: noteCtl,
+              decoration: const InputDecoration(labelText: 'ملاحظة', border: OutlineInputBorder()),
+            ),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تسوية')),
+          ],
+        ),
+      ),
+    );
+    if (result != true) return;
+    // Blank amount means "settle everything".
+    final amount = amountCtl.text.trim().isEmpty ? balance : double.tryParse(amountCtl.text.trim());
+    if (amount == null || amount <= 0) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ غير صالح'), backgroundColor: Colors.red));
+      return;
+    }
+    try {
+      await ApiService.receiveFromCollector(c['id'], amount, note: noteCtl.text.trim());
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تمت تسوية \$${amount.toStringAsFixed(2)} لـ $name'), backgroundColor: Colors.green));
+        _load();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+      }
     }
   }
 }

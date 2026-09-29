@@ -1,8 +1,21 @@
 import 'package:flutter/material.dart';
 import '../services/api_service.dart';
+import '../widgets/date_field.dart';
 import '../widgets/month_year_filter.dart';
 
 double _toDouble(dynamic v) => double.tryParse(v?.toString() ?? '') ?? 0.0;
+
+/// Rejects a typed date that is not a real `YYYY-MM-DD` value. An empty field is allowed,
+/// which the backend treats as "keep the current date" on edit and as "no date" on create.
+bool _rejectBadDate(TextEditingController ctl, BuildContext ctx) {
+  final text = ctl.text.trim();
+  if (text.isEmpty || DateField.isValid(text)) return false;
+  ScaffoldMessenger.of(ctx).showSnackBar(
+    const SnackBar(content: Text('التاريخ غير صالح، اكتبه بصيغة YYYY-MM-DD'), backgroundColor: Colors.red),
+  );
+  return true;
+}
+
 
 String _arabicZoneName(String slug) => slug == 'barouk' ? 'الباروك' : 'بيصور';
 
@@ -164,9 +177,8 @@ class _GeneralExpensesTabState extends State<_GeneralExpensesTab> {
               decoration: const InputDecoration(labelText: 'المبلغ', border: OutlineInputBorder(), prefixText: '\$ '),
             ),
             const SizedBox(height: 12),
-            TextField(
+            DateField(
               controller: dateCtrl,
-              decoration: const InputDecoration(labelText: 'التاريخ (YYYY-MM-DD)', border: OutlineInputBorder()),
             ),
             const SizedBox(height: 12),
             TextField(
@@ -178,6 +190,7 @@ class _GeneralExpensesTabState extends State<_GeneralExpensesTab> {
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
             ElevatedButton(onPressed: () async {
               if (amountCtrl.text.isEmpty) return;
+              if (_rejectBadDate(dateCtrl, ctx)) return;
               try {
                 await ApiService.addGeneralExpense(_arabicZone, {
                   'category_id': categoryId,
@@ -189,6 +202,56 @@ class _GeneralExpensesTabState extends State<_GeneralExpensesTab> {
                 _load();
               } catch (e) {
                 if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('خطأ: $e')));
+              }
+            }, child: const Text('حفظ')),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showEditExpenseDialog(dynamic e) {
+    final amountCtrl = TextEditingController(text: _toDouble(e['amount']).toStringAsFixed(2));
+    final dateCtrl = TextEditingController(text: (e['date'] as String?) ?? '');
+    final notesCtrl = TextEditingController(text: (e['notes'] as String?) ?? '');
+
+    showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('تعديل المصروف'),
+          content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: amountCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'المبلغ', border: OutlineInputBorder(), prefixText: '\$ '),
+            ),
+            const SizedBox(height: 12),
+            DateField(
+              controller: dateCtrl,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: notesCtrl,
+              decoration: const InputDecoration(labelText: 'ملاحظات', border: OutlineInputBorder()),
+            ),
+          ])),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            ElevatedButton(onPressed: () async {
+              if (amountCtrl.text.isEmpty) return;
+              if (_rejectBadDate(dateCtrl, ctx)) return;
+              try {
+                await ApiService.updateGeneralExpense(e['id'], {
+                  'amount': double.parse(amountCtrl.text),
+                  'date': dateCtrl.text,
+                  'notes': notesCtrl.text,
+                });
+                if (ctx.mounted) Navigator.pop(ctx);
+                _load();
+              } catch (err) {
+                if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('خطأ: $err')));
               }
             }, child: const Text('حفظ')),
           ],
@@ -289,6 +352,11 @@ class _GeneralExpensesTabState extends State<_GeneralExpensesTab> {
               )),
               Text('\$${_toDouble(e['amount']).toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
               IconButton(
+                icon: const Icon(Icons.edit_note, size: 18, color: Color(0xFF0D47A1)),
+                tooltip: 'تعديل',
+                onPressed: () => _showEditExpenseDialog(e),
+              ),
+              IconButton(
                 icon: const Icon(Icons.delete, size: 16, color: Colors.red),
                 onPressed: () async {
                   final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
@@ -321,6 +389,8 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
   List<dynamic> _generators = [];
   List<dynamic> _fuelEntries = [];
   List<dynamic> _oilChanges = [];
+  List<dynamic> _maintenance = [];
+  Map<String, String> _motorNames = {};
   Map<String, dynamic>? _summary;
   Map<String, dynamic>? _settings;
   bool _loading = true;
@@ -329,6 +399,14 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
   int? _selectedGeneratorId;
 
   String get _arabicZone => _arabicZoneName(widget.zoneName);
+
+  String _motorNameKey(int genId, int motor) => '$genId:$motor';
+
+  String motorLabel(int motor) {
+    final name = _motorNames[_motorNameKey(_selectedGeneratorId ?? 0, motor)];
+    if (name != null && name.trim().isNotEmpty) return name;
+    return 'موتور $motor';
+  }
 
   @override
   void initState() { super.initState(); _load(); }
@@ -345,20 +423,33 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
         if (_filterMonth != null)
           ApiService.getExpenseSummary(_arabicZone, month: _filterMonth!, year: _filterYear)
         else
-          Future.value(<String, dynamic>{'generators': [], 'total_fuel_cost': 0, 'total_oil_cost': 0, 'zone_total': 0}),
+          Future.value(<String, dynamic>{'generators': [], 'total_fuel_cost': 0, 'total_oil_cost': 0, 'total_maintenance_cost': 0, 'zone_total': 0}),
+        ApiService.getMaintenanceCosts(_arabicZone, month: _filterMonth, year: _filterYear),
+        ApiService.getMotorNames(_arabicZone),
       ]);
+      final names = <String, String>{};
+      for (final row in results[5] as List<dynamic>) {
+        names['${row['generator_id']}:${row['motor_number']}'] = (row['name'] as String?) ?? '';
+      }
       if (mounted) setState(() {
         _generators = generators;
         _fuelEntries = results[0] as List<dynamic>;
         _oilChanges = results[1] as List<dynamic>;
         _settings = results[2] as Map<String, dynamic>;
         _summary = results[3] as Map<String, dynamic>;
+        _maintenance = results[4] as List<dynamic>;
+        _motorNames = names;
         if (_selectedGeneratorId == null && generators.isNotEmpty) {
           _selectedGeneratorId = generators[0]['id'];
         }
         _loading = false;
       });
     } catch (e) { if (mounted) setState(() => _loading = false); }
+  }
+
+  List<dynamic> get _filteredMaintenance {
+    if (_selectedGeneratorId == null) return [];
+    return _maintenance.where((e) => e['generator_id'] == _selectedGeneratorId).toList();
   }
 
   List<dynamic> get _filteredFuelEntries {
@@ -421,9 +512,8 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
                 Text('\$${total.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
               ]),
               const SizedBox(height: 12),
-              TextField(
+              DateField(
                 controller: dateCtrl,
-                decoration: const InputDecoration(labelText: 'التاريخ (YYYY-MM-DD)', border: OutlineInputBorder()),
               ),
               const SizedBox(height: 12),
               TextField(
@@ -435,6 +525,7 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
               TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
               ElevatedButton(onPressed: () async {
                 if (litersCtrl.text.isEmpty || priceCtrl.text.isEmpty) return;
+                if (_rejectBadDate(dateCtrl, ctx)) return;
                 try {
                   await ApiService.addFuelEntry(_arabicZone, {
                     'liters': double.parse(litersCtrl.text),
@@ -485,19 +576,23 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
                 const SizedBox(height: 12),
                 const Text('الموتور:', style: TextStyle(fontSize: 14)),
                 Row(children: [
-                  Radio<int>(
-                    value: 1,
-                    groupValue: localMotor,
-                    onChanged: (v) { if (v != null) setDialogState(() => localMotor = v); },
-                  ),
-                  const Text('موتور 1'),
-                  const SizedBox(width: 24),
-                  Radio<int>(
-                    value: 2,
-                    groupValue: localMotor,
-                    onChanged: (v) { if (v != null) setDialogState(() => localMotor = v); },
-                  ),
-                  const Text('موتور 2'),
+                  ...[1, 2].map<Widget>((m) => Row(mainAxisSize: MainAxisSize.min, children: [
+                    Radio<int>(
+                      value: m,
+                      groupValue: localMotor,
+                      onChanged: (v) { if (v != null) setDialogState(() => localMotor = v); },
+                    ),
+                    Text(_motorNames[_motorNameKey(localGenId, m)] ?? 'موتور $m'),
+                    IconButton(
+                      icon: const Icon(Icons.edit, size: 16),
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                      tooltip: 'تغيير اسم الموتور',
+                      onPressed: () => _showMotorRenameDialog(m, generatorId: localGenId),
+                    ),
+                    const SizedBox(width: 8),
+                  ])).toList(),
                 ]),
                 const SizedBox(height: 12),
                 TextField(
@@ -506,9 +601,8 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
                   decoration: const InputDecoration(labelText: 'التكلفة', border: OutlineInputBorder(), prefixText: '\$ '),
                 ),
                 const SizedBox(height: 12),
-                TextField(
+                DateField(
                   controller: dateCtrl,
-                  decoration: const InputDecoration(labelText: 'التاريخ (YYYY-MM-DD)', border: OutlineInputBorder()),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -520,6 +614,7 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
                 TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
                 ElevatedButton(onPressed: () async {
                   if (costCtrl.text.isEmpty) return;
+                  if (_rejectBadDate(dateCtrl, ctx)) return;
                   try {
                     await ApiService.addOilChange(_arabicZone, {
                       'cost': double.parse(costCtrl.text),
@@ -539,6 +634,131 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
           ),
         );
       },
+    );
+  }
+
+  void _showMaintenanceDialog() {
+    if (_selectedGeneratorId == null) return;
+    final costCtrl = TextEditingController();
+    final dateCtrl = TextEditingController(text: '${DateTime.now().year}-${DateTime.now().month.toString().padLeft(2, '0')}-${DateTime.now().day.toString().padLeft(2, '0')}');
+    final notesCtrl = TextEditingController();
+
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        int localGenId = _selectedGeneratorId!;
+        int localMotor = 1;
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) => Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              title: const Text('إضافة صيانة مولد'),
+              content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                DropdownButtonFormField<int>(
+                  value: localGenId,
+                  decoration: const InputDecoration(labelText: 'الموقع', border: OutlineInputBorder()),
+                  items: _generators.map((g) => DropdownMenuItem<int>(
+                    value: g['id'],
+                    child: Text(g['name'] ?? ''),
+                  )).toList(),
+                  onChanged: (v) { if (v != null) setDialogState(() => localGenId = v); },
+                ),
+                const SizedBox(height: 12),
+                const Text('الموتور:', style: TextStyle(fontSize: 14)),
+                Row(children: [
+                  ...[1, 2].map<Widget>((m) => Row(mainAxisSize: MainAxisSize.min, children: [
+                    Radio<int>(
+                      value: m,
+                      groupValue: localMotor,
+                      onChanged: (v) { if (v != null) setDialogState(() => localMotor = v); },
+                    ),
+                    Text(_motorNames[_motorNameKey(localGenId, m)] ?? 'موتور $m'),
+                    IconButton(
+                      icon: const Icon(Icons.edit, size: 16),
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                      tooltip: 'تغيير اسم الموتور',
+                      onPressed: () => _showMotorRenameDialog(m, generatorId: localGenId),
+                    ),
+                    const SizedBox(width: 8),
+                  ])).toList(),
+                ]),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: costCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: 'التكلفة', border: OutlineInputBorder(), prefixText: '\$ '),
+                ),
+                const SizedBox(height: 12),
+                DateField(
+                  controller: dateCtrl,
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: notesCtrl,
+                  decoration: const InputDecoration(labelText: 'ملاحظات', border: OutlineInputBorder()),
+                ),
+              ])),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+                ElevatedButton(onPressed: () async {
+                  if (costCtrl.text.isEmpty) return;
+                  if (_rejectBadDate(dateCtrl, ctx)) return;
+                  try {
+                    await ApiService.addMaintenanceCost(_arabicZone, {
+                      'cost': double.parse(costCtrl.text),
+                      'date': dateCtrl.text,
+                      'notes': notesCtrl.text,
+                      'generator_id': localGenId,
+                      'motor_number': localMotor,
+                    });
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    _load();
+                  } catch (e) {
+                    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('خطأ: $e')));
+                  }
+                }, child: const Text('حفظ')),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showMotorRenameDialog(int motor, {int? generatorId}) {
+    final genId = generatorId ?? _selectedGeneratorId;
+    if (genId == null) return;
+    final textDir = TextDirection.rtl;
+    final ctxText = context;
+    final ctrl = TextEditingController(text: _motorNames[_motorNameKey(genId, motor)] ?? 'موتور $motor');
+    showDialog(
+      context: ctxText,
+      builder: (ctx) => Directionality(
+        textDirection: textDir,
+        child: AlertDialog(
+          title: Text('تسمية ${motor == 1 ? 'الموتور الأول' : 'الموتور الثاني'}'),
+          content: TextField(
+            controller: ctrl,
+            decoration: const InputDecoration(labelText: 'اسم الموتور', border: OutlineInputBorder()),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            ElevatedButton(onPressed: () async {
+              final name = ctrl.text.trim();
+              if (name.isEmpty) return;
+              try {
+                await ApiService.saveMotorName(genId, motor, name);
+                if (ctx.mounted) Navigator.pop(ctx);
+                _load();
+              } catch (e) {
+                if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('خطأ: $e')));
+              }
+            }, child: const Text('حفظ')),
+          ],
+        ),
+      ),
     );
   }
 
@@ -605,6 +825,8 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
                 const SizedBox(height: 24),
                 _buildOilSection(),
                 const SizedBox(height: 24),
+                _buildMaintenanceSection(),
+                const SizedBox(height: 24),
                 _buildZoneTotal(),
               ],
             ]),
@@ -641,6 +863,10 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
           Text(selectedGenName, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
           const Divider(),
           _summaryRow('إجمالي المازوت', _toDouble(genSummary['fuel_cost'])),
+          _summaryRow('إجمالي غيار الزيت', _toDouble(genSummary['oil_cost'])),
+          if (_toDouble(genSummary['maintenance_cost']) > 0)
+            _summaryRow('إجمالي الصيانة', _toDouble(genSummary['maintenance_cost'])),
+          _summaryRow('إجمالي المولد', _toDouble(genSummary['total']), bold: true, color: const Color(0xFF0D47A1)),
         ]),
       ),
     );
@@ -701,7 +927,27 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
             ),
           ),
         ))),
+      if (filtered.isNotEmpty) ...[
+        const SizedBox(height: 6),
+        _sectionSubtotal('إجمالي المازوت', filtered.fold<double>(0, (s, e) => s + _toDouble(e['total_cost']))),
+      ],
     ]);
+  }
+
+  Widget _sectionSubtotal(String label, double amount) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0D47A1).withOpacity(0.08),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFF0D47A1).withOpacity(0.3)),
+      ),
+      child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Text(label, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Color(0xFF0D47A1))),
+        Text('\$${amount.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF0D47A1))),
+      ]),
+    );
   }
 
   Map<int, Map<String, dynamic>> _latestOilPerMotor() {
@@ -721,6 +967,8 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
         const Text('غيار الزيت', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        const Spacer(),
+        Text('انقر الموتور مرتين لإعادة تسميته', style: TextStyle(fontSize: 11, color: Colors.grey[400])),
       ]),
       const SizedBox(height: 8),
       if (latestPerMotor.isNotEmpty)
@@ -732,7 +980,17 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
               for (int m = 1; m <= 2; m++) ...[
                 if (latestPerMotor.containsKey(m)) ...[
                   Row(children: [
-                    Text('موتور $m:', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                    GestureDetector(
+                      onDoubleTap: () => _showMotorRenameDialog(m),
+                      child: Text('${motorLabel(m)}:', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                    ),
+                    InkWell(
+                      onTap: () => _showMotorRenameDialog(m),
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(Icons.edit, size: 14, color: Colors.grey),
+                      ),
+                    ),
                     const SizedBox(width: 8),
                     Text('آخر غيار ${latestPerMotor[m]!['date'] ?? ''} - \$${_toDouble(latestPerMotor[m]!['cost']).toStringAsFixed(2)}',
                       style: TextStyle(fontSize: 13, color: Colors.grey[700])),
@@ -757,7 +1015,7 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
           margin: const EdgeInsets.only(bottom: 6),
           child: ListTile(
             dense: true,
-            title: Text('\$${_toDouble(e['cost']).toStringAsFixed(2)} - موتور ${e['motor_number'] ?? 1}'),
+            title: Text('\$${_toDouble(e['cost']).toStringAsFixed(2)} - ${motorLabel(e['motor_number'] ?? 1)}'),
             subtitle: Text.rich(TextSpan(children: [
               if (e['date'] != null) TextSpan(text: '${e['date']}'),
               if (e['notes'] != null && (e['notes'] as String).isNotEmpty) TextSpan(text: ' | ${e['notes']}'),
@@ -774,24 +1032,118 @@ class _GeneratorExpensesTabState extends State<_GeneratorExpensesTab> {
             ),
           ),
         ))),
+      if (filtered.isNotEmpty) ...[
+        const SizedBox(height: 6),
+        _sectionSubtotal('إجمالي غيار الزيت', filtered.fold<double>(0, (s, e) => s + _toDouble(e['cost']))),
+      ],
+    ]);
+  }
+
+  Map<int, Map<String, dynamic>> _latestMaintenancePerMotor() {
+    final result = <int, Map<String, dynamic>>{};
+    for (final e in _filteredMaintenance) {
+      final motor = e['motor_number'] ?? 1;
+      if (!result.containsKey(motor)) {
+        result[motor] = e as Map<String, dynamic>;
+      }
+    }
+    return result;
+  }
+
+  Widget _buildMaintenanceSection() {
+    final filtered = _filteredMaintenance;
+    final latestPerMotor = _latestMaintenancePerMotor();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        const Text('صيانة المولدات', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        const Spacer(),
+        Text('انقر الموتور مرتين لإعادة تسميته', style: TextStyle(fontSize: 11, color: Colors.grey[400])),
+      ]),
+      const SizedBox(height: 8),
+      if (latestPerMotor.isNotEmpty)
+        Card(
+          margin: const EdgeInsets.only(bottom: 8),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              for (int m = 1; m <= 2; m++) ...[
+                if (latestPerMotor.containsKey(m)) ...[
+                  Row(children: [
+                    GestureDetector(
+                      onDoubleTap: () => _showMotorRenameDialog(m),
+                      child: Text('${motorLabel(m)}:', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                    ),
+                    InkWell(
+                      onTap: () => _showMotorRenameDialog(m),
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(Icons.edit, size: 14, color: Colors.grey),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text('آخر صيانة ${latestPerMotor[m]!['date'] ?? ''} - \$${_toDouble(latestPerMotor[m]!['cost']).toStringAsFixed(2)}',
+                      style: TextStyle(fontSize: 13, color: Colors.grey[700])),
+                  ]),
+                  const SizedBox(height: 4),
+                ],
+              ],
+            ]),
+          ),
+        ),
+      SizedBox(width: double.infinity, child: ElevatedButton.icon(
+        onPressed: _showMaintenanceDialog,
+        icon: const Icon(Icons.add),
+        label: const Text('إضافة صيانة'),
+        style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white),
+      )),
+      const SizedBox(height: 8),
+      if (filtered.isEmpty)
+        const Center(child: Padding(padding: EdgeInsets.all(16), child: Text('لا توجد entries', style: TextStyle(color: Colors.grey))))
+      else
+        ...(filtered.map((e) => Card(
+          margin: const EdgeInsets.only(bottom: 6),
+          child: ListTile(
+            dense: true,
+            title: Text('\$${_toDouble(e['cost']).toStringAsFixed(2)} - ${motorLabel(e['motor_number'] ?? 1)}'),
+            subtitle: Text.rich(TextSpan(children: [
+              if (e['date'] != null) TextSpan(text: '${e['date']}'),
+              if (e['notes'] != null && (e['notes'] as String).isNotEmpty) TextSpan(text: ' | ${e['notes']}'),
+            ])),
+            trailing: IconButton(
+              icon: const Icon(Icons.delete, size: 18, color: Colors.red),
+              onPressed: () async {
+                final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
+                  title: const Text('حذف'), content: const Text('هل أنت متأكد؟'),
+                  actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')), ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف'))],
+                )));
+                if (confirm == true) { try { await ApiService.deleteMaintenanceCost(e['id']); _load(); } catch (_) {} }
+              },
+            ),
+          ),
+        ))),
     ]);
   }
 
   Widget _buildZoneTotal() {
-    if (_summary == null || _summary!.isEmpty) return const SizedBox();
-    final zoneTotal = _toDouble(_summary!['zone_total']);
-    final gens = (_summary!['generators'] as List<dynamic>?) ?? [];
+    final fuel = _filteredFuelEntries.fold<double>(0, (s, e) => s + _toDouble(e['total_cost']));
+    final oil = _filteredOilChanges.fold<double>(0, (s, e) => s + _toDouble(e['cost']));
+    final maint = _filteredMaintenance.fold<double>(0, (s, e) => s + _toDouble(e['cost']));
+    final grand = fuel + oil + maint;
+    final gens = (_summary?['generators'] as List<dynamic>?) ?? [];
     final breakdown = gens.map((g) => '${g['name']}: \$${_toDouble(g['total']).toStringAsFixed(2)}').join(' + ');
     return Card(
       color: const Color(0xFF0D47A1).withOpacity(0.05),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('إجمالي مصاريف ${_arabicZone} هذا الشهر: \$${zoneTotal.toStringAsFixed(2)}',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: const Color(0xFF0D47A1))),
+          _summaryRow('إجمالي المازوت', fuel),
+          _summaryRow('إجمالي غيار الزيت', oil),
+          _summaryRow('إجمالي الصيانة', maint),
+          const Divider(),
+          _summaryRow('الإجمالي الكلي', grand, bold: true, color: const Color(0xFF0D47A1)),
           if (breakdown.isNotEmpty) ...[
             const SizedBox(height: 4),
-            Text('($breakdown)', style: TextStyle(fontSize: 12, color: Colors.grey[700])),
+            Text('حسب المولد — $breakdown', style: TextStyle(fontSize: 12, color: Colors.grey[700])),
           ],
         ]),
       ),

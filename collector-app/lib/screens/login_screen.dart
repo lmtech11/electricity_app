@@ -62,7 +62,8 @@ class _LoginScreenState extends State<LoginScreen> {
                   controller: _phoneController,
                   decoration: const InputDecoration(labelText: 'رقم الهاتف', prefixIcon: Icon(Icons.phone), border: OutlineInputBorder()),
                   keyboardType: TextInputType.phone,
-                  textDirection: TextDirection.rtl,
+                  textDirection: TextDirection.ltr,
+                  textAlign: TextAlign.left,
                 ),
                 const SizedBox(height: 16),
                 TextField(

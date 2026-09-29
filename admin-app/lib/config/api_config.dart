@@ -18,7 +18,12 @@ class ApiConfig {
   static String get collectorsUrl => '$baseUrl/api/collectors';
   static String collectorStatsUrl(int id) =>
       '$baseUrl/api/collectors/$id/stats';
+  static String collectorOpeningBalanceUrl(int id) =>
+      '$baseUrl/api/collectors/$id/opening-balance';
+  static String collectorReceiveUrl(int id) =>
+      '$baseUrl/api/collectors/$id/receive';
   static String get subscribersUrl => '$baseUrl/api/subscribers';
+  static String get subscribersTotalsUrl => '$baseUrl/api/subscribers/totals';
   static String get importExcelUrl => '$baseUrl/api/subscribers/import-excel';
   static String subscriberUrl(int id) => '$baseUrl/api/subscribers/$id';
   static String get invoicesUrl => '$baseUrl/api/invoices';
@@ -55,14 +60,23 @@ class ApiConfig {
   static String generalExpensesUrl(String zone) => '$baseUrl/api/general-expenses/$zone';
   static String generalExpenseByIdUrl(int id) => '$baseUrl/api/general-expenses/$id';
 
+  static String expensesMaintenanceUrl(String zone) => '$baseUrl/api/expenses/maintenance/$zone';
+  static String expensesMaintenanceByIdUrl(int id) => '$baseUrl/api/expenses/maintenance/$id';
+  static String expensesMotorsUrl(String zone) => '$baseUrl/api/expenses/motors/$zone';
+  static String expensesMotorUrl(int generatorId, int motorNumber) => '$baseUrl/api/expenses/motors/$generatorId/$motorNumber';
+
   static String annualSubscribersUrl(String zone) => '$baseUrl/api/annual-subscribers/$zone';
   static String annualSubscriberUrl(int id) => '$baseUrl/api/annual-subscribers/$id';
   static String annualSubscriberPayUrl(int id) => '$baseUrl/api/annual-subscribers/$id/pay';
   static String annualSubscriberHistoryUrl(int id) => '$baseUrl/api/annual-subscribers/$id/history';
 
   static String annualReportUrl(String zone, int year) => '$baseUrl/api/annual-report/$zone/$year';
+  static String annualEntriesUrl(String zone) => '$baseUrl/api/annual-entries/$zone';
+  static String annualEntryUrl(int id) => '$baseUrl/api/annual-entries/$id';
 
   static String get exchangeRateUrl => '$baseUrl/api/exchange-rate';
 
   static String get readingsUrl => '$baseUrl/api/readings';
+  static String readingUrl(int id) => '$baseUrl/api/readings/$id';
+  static String readingCorrectionsUrl(int id) => '$baseUrl/api/readings/corrections/$id';
 }

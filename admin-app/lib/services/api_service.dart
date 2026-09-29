@@ -129,6 +129,14 @@ class ApiService {
     return await _get(ApiConfig.collectorStatsUrl(id), params: p.isNotEmpty ? p : null);
   }
 
+  static Future<void> setCollectorOpeningBalance(int id, double amount) async {
+    await _put(ApiConfig.collectorOpeningBalanceUrl(id), body: {'opening_balance': amount});
+  }
+
+  static Future<void> receiveFromCollector(int id, double amount, {String note = ''}) async {
+    await _post(ApiConfig.collectorReceiveUrl(id), body: {'amount': amount, 'note': note});
+  }
+
   static Future<List<dynamic>> getSubscribers({
     String? search,
     String? zone,
@@ -142,6 +150,18 @@ class ApiService {
       ApiConfig.subscribersUrl,
       params: p.isNotEmpty ? p : null,
     );
+  }
+
+  static Future<Map<String, dynamic>> getSubscribersTotals({
+    String? zone,
+    int? month,
+    int? year,
+  }) async {
+    final p = <String, String>{};
+    if (zone != null) p['zone'] = zone;
+    if (month != null) p['month'] = month.toString();
+    if (year != null) p['year'] = year.toString();
+    return await _get(ApiConfig.subscribersTotalsUrl, params: p.isNotEmpty ? p : null);
   }
 
   static Future<Map<String, dynamic>> getSubscriberDetail(int id) async =>
@@ -165,6 +185,27 @@ class ApiService {
   static Future<void> activateSubscriber(int id) async {
     await _put('${ApiConfig.subscriberUrl(id)}/activate');
   }
+  static Future<void> bulkUpdateSubscribers(List<int> ids, bool isActive) async {
+    await _put('${ApiConfig.subscribersUrl}/bulk-status', body: {'ids': ids, 'is_active': isActive});
+  }
+  // Admin-only counter correction. The server recomputes consumption/amount, refreshes the
+  // linked invoice and debt, chains any later months, and writes an audit entry.
+  static Future<Map<String, dynamic>> updateReading(
+    int id,
+    double newReading, {
+    double? oldReading,
+    String? reason,
+  }) async {
+    return await _put(ApiConfig.readingUrl(id), body: {
+      'new_reading': newReading,
+      if (oldReading != null) 'old_reading': oldReading,
+      if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+    });
+  }
+
+  static Future<List<dynamic>> getReadingCorrections(int readingId) async {
+    return await _get(ApiConfig.readingCorrectionsUrl(readingId));
+  }
 
   static Future<Map<String, dynamic>> getInvoices({
     String? month,
@@ -172,6 +213,7 @@ class ApiService {
     String? status,
     String? zone,
     String? collectorId,
+    String? neighborhood,
   }) async {
     final p = <String, String>{};
     if (month != null) p['month'] = month;
@@ -179,6 +221,7 @@ class ApiService {
     if (status != null) p['status'] = status;
     if (zone != null) p['zone'] = zone;
     if (collectorId != null) p['collector_id'] = collectorId;
+    if (neighborhood != null) p['neighborhood'] = neighborhood;
     return await _get(ApiConfig.invoicesUrl, params: p.isNotEmpty ? p : null);
   }
 
@@ -200,6 +243,10 @@ class ApiService {
 
   static Future<void> partialSettleDebt(int id, double amount) async {
     await _post(ApiConfig.partialSettleDebtUrl(id), body: {'amount': amount});
+  }
+
+  static Future<Map<String, dynamic>> addDebt(int subscriberId, double amount, {String note = ''}) async {
+    return await _post(ApiConfig.debtsUrl, body: {'subscriber_id': subscriberId, 'amount': amount, 'note': note}) as Map<String, dynamic>;
   }
 
   static Future<void> createUser(Map<String, dynamic> data) async {
@@ -285,8 +332,26 @@ class ApiService {
   }
   static Future<Map<String, dynamic>> addGeneralExpense(String zone, Map<String, dynamic> data) async =>
       await _post(ApiConfig.generalExpensesUrl(zone), body: data);
+  static Future<void> updateGeneralExpense(int id, Map<String, dynamic> data) async =>
+      await _put(ApiConfig.generalExpenseByIdUrl(id), body: data);
   static Future<void> deleteGeneralExpense(int id) async =>
       await _delete(ApiConfig.generalExpenseByIdUrl(id));
+
+  static Future<Map<String, dynamic>> addMaintenanceCost(String zone, Map<String, dynamic> data) async =>
+      await _post(ApiConfig.expensesMaintenanceUrl(zone), body: data);
+  static Future<List<dynamic>> getMaintenanceCosts(String zone, {int? month, int? year}) async {
+    final p = <String, String>{};
+    if (month != null) p['month'] = month.toString();
+    if (year != null) p['year'] = year.toString();
+    return await _get(ApiConfig.expensesMaintenanceUrl(zone), params: p.isNotEmpty ? p : null);
+  }
+  static Future<void> deleteMaintenanceCost(int id) async =>
+      await _delete(ApiConfig.expensesMaintenanceByIdUrl(id));
+
+  static Future<List<dynamic>> getMotorNames(String zone) async =>
+      await _get(ApiConfig.expensesMotorsUrl(zone));
+  static Future<void> saveMotorName(int generatorId, int motorNumber, String name) async =>
+      await _put(ApiConfig.expensesMotorUrl(generatorId, motorNumber), body: {'name': name});
 
   static Future<List<dynamic>> getAnnualSubscribers(String zone) async =>
       await _get(ApiConfig.annualSubscribersUrl(zone));
@@ -301,8 +366,28 @@ class ApiService {
   static Future<List<dynamic>> getAnnualSubscriberHistory(int id) async =>
       await _get(ApiConfig.annualSubscriberHistoryUrl(id));
 
-  static Future<Map<String, dynamic>> getAnnualReport(String zone, int year) async =>
-      await _get(ApiConfig.annualReportUrl(zone, year));
+  static Future<List<dynamic>> getAnnualEntries(String zone, {int? month, int? year, String? kind}) async {
+    final p = <String, String>{};
+    if (month != null) p['month'] = month.toString();
+    if (year != null) p['year'] = year.toString();
+    if (kind != null) p['kind'] = kind;
+    return await _get(ApiConfig.annualEntriesUrl(zone), params: p.isNotEmpty ? p : null);
+  }
+
+  static Future<Map<String, dynamic>> addAnnualEntry(String zone, Map<String, dynamic> data) async =>
+      await _post(ApiConfig.annualEntriesUrl(zone), body: data);
+
+  static Future<void> updateAnnualEntry(int id, Map<String, dynamic> data) async =>
+      await _put(ApiConfig.annualEntryUrl(id), body: data);
+
+  static Future<void> deleteAnnualEntry(int id) async =>
+      await _delete(ApiConfig.annualEntryUrl(id));
+
+  static Future<Map<String, dynamic>> getAnnualReport(String zone, int year, {int? month}) async {
+    final p = <String, String>{};
+    if (month != null) p['month'] = month.toString();
+    return await _get(ApiConfig.annualReportUrl(zone, year), params: p.isNotEmpty ? p : null);
+  }
 
   static Future<Map<String, dynamic>> importSubscribersFromExcel(String filePath, String ampere, String zone) async {
     final uri = Uri.parse(ApiConfig.importExcelUrl);
@@ -325,6 +410,61 @@ class ApiService {
       'month': month,
       'year': year,
     });
+  }
+
+  static Future<Map<String, dynamic>> issueBatchInvoices(String zone, int month, int year) async {
+    return await _post('${ApiConfig.invoicesUrl}/issue-batch', body: {
+      'zone': zone,
+      'month': month,
+      'year': year,
+    });
+  }
+
+  /// Closes an invoice from the invoices screen. The money is booked to the office account.
+  /// Omit [amount] to close it in full.
+  static Future<Map<String, dynamic>> closeInvoice(int invoiceId, {double? amount, String note = ''}) async {
+    return await _post('${ApiConfig.invoicesUrl}/$invoiceId/close', body: {
+      if (amount != null) 'amount': amount,
+      if (note.isNotEmpty) 'note': note,
+    });
+  }
+
+  /// Creates a "فواتير خاصة" invoice whose prices are entered by the admin and ignore the
+  /// pricing settings entirely.
+  static Future<Map<String, dynamic>> createSpecialInvoice({
+    required int subscriberId,
+    required int month,
+    required int year,
+    required double newReading,
+    double? oldReading,
+    required double subscription,
+    required double kwhRate,
+    bool paid = false,
+    String notes = '',
+  }) async {
+    return await _post('${ApiConfig.invoicesUrl}/special', body: {
+      'subscriber_id': subscriberId,
+      'month': month,
+      'year': year,
+      'new_reading': newReading,
+      if (oldReading != null) 'old_reading': oldReading,
+      'subscription': subscription,
+      'kwh_rate': kwhRate,
+      'paid': paid,
+      if (notes.isNotEmpty) 'notes': notes,
+    });
+  }
+
+  static Future<List<dynamic>> getSpecialInvoices({int? month, int? year, String? zone}) async {
+    final p = <String, String>{};
+    if (month != null) p['month'] = '$month';
+    if (year != null) p['year'] = '$year';
+    if (zone != null) p['zone'] = zone;
+    return await _get('${ApiConfig.invoicesUrl}/special/list', params: p.isNotEmpty ? p : null);
+  }
+
+  static Future<void> markInvoicePrinted(int invoiceId) async {
+    await _post('${ApiConfig.invoicesUrl}/$invoiceId/mark-printed');
   }
 
   static Future<Map<String, dynamic>> addReading(Map<String, dynamic> data) async =>

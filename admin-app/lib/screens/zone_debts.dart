@@ -16,6 +16,9 @@ class _ZoneDebtsState extends State<ZoneDebts> {
   String? _error;
   int? _filterMonth;
   int _filterYear = lebanonNow.year;
+  String? _filterNeighborhood;
+  final _searchController = TextEditingController();
+  String _searchQuery = '';
 
   String get _arabicZone => widget.zoneName == 'barouk' ? 'الباروك' : widget.zoneName == 'baissour' ? 'بيصور' : widget.zoneName;
 
@@ -29,6 +32,12 @@ class _ZoneDebtsState extends State<ZoneDebts> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -57,6 +66,42 @@ class _ZoneDebtsState extends State<ZoneDebts> {
       }
     }
   }
+
+  List<dynamic> get _allDebts => (_debtsData?['debts'] as List<dynamic>?) ?? [];
+
+  List<String> get _neighborhoods {
+    final set = <String>{};
+    for (final d in _allDebts) {
+      final n = d['neighborhood'] as String? ?? '';
+      if (n.isNotEmpty) {
+        final base = n.split(RegExp(r'[/\\]')).first.trim();
+        if (base.isNotEmpty) set.add(base);
+      }
+    }
+    final list = set.toList();
+    list.sort();
+    return list;
+  }
+
+  String _baseNeighborhood(dynamic d) =>
+    ((d['neighborhood'] as String? ?? '').split(RegExp(r'[/\\]')).first).trim();
+
+  bool _matchesNeighborhood(dynamic d) {
+    if (_filterNeighborhood == null || _filterNeighborhood!.isEmpty) return true;
+    return _baseNeighborhood(d) == _filterNeighborhood;
+  }
+
+  bool _matchesSearch(dynamic d) {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    final name = ((d['subscriber_name'] as String? ?? '') + ' ' + (d['neighborhood'] as String? ?? '')).toLowerCase();
+    return name.contains(q);
+  }
+
+  bool _isFrozen(dynamic d) => (d['is_active'] as num?)?.toInt() == 0;
+
+  List<dynamic> get _activeDebts => _allDebts.where((d) => !_isFrozen(d) && _matchesNeighborhood(d) && _matchesSearch(d)).toList();
+  List<dynamic> get _frozenDebts => _allDebts.where((d) => _isFrozen(d) && _matchesNeighborhood(d) && _matchesSearch(d)).toList();
 
   Future<void> _settle(int id) async {
     final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
@@ -92,6 +137,17 @@ class _ZoneDebtsState extends State<ZoneDebts> {
     if (result == null) return;
     try { await ApiService.partialSettleDebt(id, result); if (!mounted) return; ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تمت التسوية الجزئية'), backgroundColor: Colors.green)); _load(); }
     catch (e) { if (!mounted) return; ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red)); }
+  }
+
+  Widget _sectionHeader(String title, Color color) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
+      child: Row(children: [
+        Container(width: 4, height: 16, color: color),
+        const SizedBox(width: 6),
+        Text(title, style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
+      ]),
+    );
   }
 
   @override
@@ -132,6 +188,36 @@ class _ZoneDebtsState extends State<ZoneDebts> {
                       initialMonth: _filterMonth, initialYear: _filterYear,
                       onChanged: (m, y) { _filterMonth = m; _filterYear = y; _load(); },
                     ),
+                    const SizedBox(height: 8),
+                    Wrap(spacing: 8, runSpacing: 8, children: [
+                      SizedBox(
+                        width: 160,
+                        child: DropdownButtonFormField<String?>(
+                          initialValue: _filterNeighborhood,
+                          decoration: const InputDecoration(labelText: 'الحي', border: OutlineInputBorder(), isDense: true),
+                          items: [
+                            const DropdownMenuItem<String?>(value: null, child: Text('الكل')),
+                            ..._neighborhoods.map((n) => DropdownMenuItem<String?>(value: n, child: Text(n))),
+                          ],
+                          onChanged: (v) => setState(() => _filterNeighborhood = v),
+                        ),
+                      ),
+                    ]),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: _searchController,
+                      onChanged: (v) => setState(() => _searchQuery = v),
+                      decoration: InputDecoration(
+                        hintText: 'ابحث بالاسم أو الحي...',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: _searchQuery.isNotEmpty
+                            ? IconButton(icon: const Icon(Icons.clear), onPressed: () { _searchController.clear(); setState(() => _searchQuery = ''); })
+                            : null,
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                        filled: true, fillColor: Colors.grey[100], isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
                     Card(
                       color: Colors.red.withOpacity(0.1),
                       child: Padding(
@@ -160,9 +246,16 @@ class _ZoneDebtsState extends State<ZoneDebts> {
                       ),
                     ),
                     const SizedBox(height: 16),
-                    ...((_debtsData!['debts'] as List<dynamic>?) ?? [])
-                        .map((d) => _buildDebtCard(d))
-                        .toList(),
+                    if (_frozenDebts.isNotEmpty) ...[
+                      _sectionHeader('مجمّدون (${_frozenDebts.length})', Colors.orange),
+                      ..._frozenDebts.map((d) => _buildDebtCard(d, frozen: true)).toList(),
+                      const SizedBox(height: 8),
+                    ],
+                    _sectionHeader('نشطون (${_activeDebts.length})', Colors.blue),
+                    if (_activeDebts.isEmpty)
+                      const Padding(padding: EdgeInsets.only(top: 16), child: Center(child: Text('لا توجد ديون مفتوحة', style: TextStyle(color: Colors.grey))))
+                    else
+                      ..._activeDebts.map((d) => _buildDebtCard(d)).toList(),
                   ],
                 ),
               ),
@@ -170,23 +263,28 @@ class _ZoneDebtsState extends State<ZoneDebts> {
     );
   }
 
-  Widget _buildDebtCard(dynamic d) {
+  Widget _buildDebtCard(dynamic d, {bool frozen = false}) {
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
+      color: frozen ? Colors.orange[50] : null,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              d['subscriber_name'] ?? '',
-              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-            ),
-            const SizedBox(height: 8),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text('الجابي: ${d['collector_name'] ?? 'بدون'}'),
+                Row(children: [
+                  if (frozen) ...[
+                    const Icon(Icons.ac_unit, size: 16, color: Colors.orange),
+                    const SizedBox(width: 4),
+                  ],
+                  Text(
+                    d['subscriber_name'] ?? '',
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                  ),
+                ]),
                 Text(
                   '\$${((d['amount'] as num?) ?? 0).toStringAsFixed(2)}',
                   style: const TextStyle(
@@ -197,6 +295,7 @@ class _ZoneDebtsState extends State<ZoneDebts> {
               ],
             ),
             const SizedBox(height: 4),
+            Text('الجابي: ${d['collector_name'] ?? 'بدون'}${_baseNeighborhood(d).isNotEmpty ? ' | الحي: ${_baseNeighborhood(d)}' : ''}'),
             Text('الشهر الأصلي: ${d['originalMonth'] ?? 'N/A'}'),
             Text('كم شهر مضى: ${d['monthsPassed'] ?? 0} شهر'),
             const SizedBox(height: 12),

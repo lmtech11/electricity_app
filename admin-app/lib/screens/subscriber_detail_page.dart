@@ -126,6 +126,214 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
     );
   }
 
+  // تصحيح العداد for a single reading row: recompute consumption/amount, refresh the linked
+  // invoice and debt, chain later months, and record an audit entry.
+  Future<void> _showCorrectCounterDialog(Map<String, dynamic> r) async {
+    final readingId = r['id'] as int?;
+    if (readingId == null) return;
+    final oldReading = _toDouble(r['old_reading']);
+    final newReading = _toDouble(r['new_reading']);
+    final hasInvoice = (_data?['invoices'] as List? ?? [])
+        .any((i) => i is Map && _toInt(i['reading_id']) == readingId);
+
+    final valueCtrl = TextEditingController(text: newReading > 0 ? newReading.toStringAsFixed(0) : '');
+    final reasonCtrl = TextEditingController();
+    bool saving = false;
+    List<dynamic> corrections = <dynamic>[];
+
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Row(children: [
+              Icon(Icons.edit_note, color: Color(0xFF0D47A1)),
+              SizedBox(width: 8),
+              Text('تصحيح العداد'),
+            ]),
+            content: SizedBox(
+              width: 400,
+              child: SingleChildScrollView(
+                child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('المشترك: ${_data?['name'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                  _infoRow('الشهر', '${_toInt(r['month'])} / ${_toInt(r['year'])}'),
+                  _infoRow('العداد القديم', oldReading.toStringAsFixed(0)),
+                  _infoRow('القراءة الحالية', newReading.toStringAsFixed(0)),
+                  _infoRow('الاستهلاك الحالي', _toDouble(r['consumption']).toStringAsFixed(0)),
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: hasInvoice ? Colors.red.withOpacity(0.1) : Colors.green.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      hasInvoice
+                          ? 'تم توليد فاتورة لهذا الشهر - سيتم تعديل قيمها تلقائياً'
+                          : 'لم يتم توليد فاتورة لهذا الشهر بعد',
+                      style: TextStyle(fontSize: 12, color: hasInvoice ? Colors.red : Colors.green),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: valueCtrl,
+                    autofocus: true,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'القراءة الصحيحة *',
+                      hintText: 'أدخل القراءة الصحيحة للعداد',
+                      prefixIcon: Icon(Icons.edit_note),
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: reasonCtrl,
+                    maxLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'سبب التصحيح (اختياري)',
+                      hintText: 'مثال: خطأ في القراءة من الجابي',
+                      prefixIcon: Icon(Icons.note_alt_outlined),
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text('سيتم إعادة حساب الاستهلاك والفواتير والديون تلقائياً', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                  if (corrections.isNotEmpty) ...[
+                    const Divider(height: 20),
+                    const Text('سجل التصحيحات السابقة', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                    ...corrections.map((c) => Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2),
+                          child: Text(
+                            '${_toDouble(c['old_reading']).toStringAsFixed(0)} ← ${_toDouble(c['new_reading']).toStringAsFixed(0)}'
+                            '${(c['reason'] as String? ?? '').isEmpty ? '' : ' - ${c['reason']}'}',
+                            style: const TextStyle(fontSize: 11, color: Colors.grey),
+                          ),
+                        )),
+                  ],
+                ]),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        try {
+                          final res = await ApiService.getReadingCorrections(readingId);
+                          if (ctx.mounted) setDialogState(() => corrections = res);
+                        } catch (_) {}
+                      },
+                child: const Text('سجل التصحيحات'),
+              ),
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: saving ? null : () async {
+                  final v = double.tryParse(valueCtrl.text.trim());
+                  if (v == null) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال قراءة صحيحة'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  if (v < oldReading) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('القراءة الجديدة لا يمكن أن تكون أقل من القديمة'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  if (v == newReading) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('القراءة لم تتغير'), backgroundColor: Colors.orange));
+                    return;
+                  }
+                  setDialogState(() => saving = true);
+                  try {
+                    final res = await ApiService.updateReading(readingId, v, reason: reasonCtrl.text);
+                    final cascaded = _toInt(res['cascaded_readings']);
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    _load();
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      content: Text(cascaded > 0
+                          ? 'تم التصحيح بنجاح - تم تحديث $cascaded قراءة لاحقة'
+                          : 'تم تصحيح العداد بنجاح'),
+                      backgroundColor: Colors.green,
+                    ));
+                  } catch (e) {
+                    setDialogState(() => saving = false);
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                  }
+                },
+                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF0D47A1), foregroundColor: Colors.white),
+                child: saving
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                    : const Text('تصحيح'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showAddDebtDialog() {
+    final amtCtrl = TextEditingController();
+    final noteCtrl = TextEditingController();
+    bool saving = false;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('إضافة دين'),
+            content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('المشترك: ${_data?['name'] ?? ''}', style: const TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: amtCtrl,
+                autofocus: true,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'مبلغ الدين بالدولار', prefixText: '\$ ', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: noteCtrl,
+                decoration: const InputDecoration(labelText: 'ملاحظة (اختياري)', border: OutlineInputBorder()),
+              ),
+            ]),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton(
+                onPressed: saving ? null : () async {
+                  final amount = double.tryParse(amtCtrl.text);
+                  if (amount == null || amount <= 0) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
+                    return;
+                  }
+                  setDialogState(() => saving = true);
+                  try {
+                    await ApiService.addDebt(widget.subscriberId, amount, note: noteCtrl.text);
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    _load();
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تمت إضافة الدين'), backgroundColor: Colors.green));
+                  } catch (e) {
+                    setDialogState(() => saving = false);
+                    if (!ctx.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+                  }
+                },
+                child: saving ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Text('إضافة'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Directionality(textDirection: TextDirection.rtl, child: Scaffold(
     appBar: AppBar(title: Text(_data?['name'] ?? 'تفاصيل المشترك')),
@@ -141,6 +349,7 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                   Text(_data!['name'] ?? '', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
                   const Divider(),
                   _infoRow('العنوان', _data!['address'] ?? ''),
+                  _infoRow('رقم الهاتف', _data!['phone'] ?? '', ltr: true),
                   _infoRow('رقم العداد', _data!['meter_number'] ?? ''),
                   _infoRow('المنطقة/الحي', _data!['neighborhood'] ?? ''),
                   _infoRow('المنطقة', _data!['zone_name'] ?? _data!['zone'] ?? ''),
@@ -217,7 +426,27 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                           Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                             Text('${r['month']}/${r['year']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                            Text('\$${_toDouble(r['amount_due']).toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
+                            Row(mainAxisSize: MainAxisSize.min, children: [
+                              Text('\$${_toDouble(r['amount_due']).toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
+                              const SizedBox(width: 4),
+                              InkWell(
+                                onTap: () => _showCorrectCounterDialog(r),
+                                borderRadius: BorderRadius.circular(12),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.indigo.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(color: Colors.indigo.withOpacity(0.4)),
+                                  ),
+                                  child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                                    Icon(Icons.edit_note, size: 14, color: Colors.indigo),
+                                    SizedBox(width: 3),
+                                    Text('تصحيح العداد', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.indigo)),
+                                  ]),
+                                ),
+                              ),
+                            ]),
                           ]),
                           const Divider(height: 12),
                           _infoRow('العداد القديم', _toDouble(r['old_reading']).toStringAsFixed(0)),
@@ -255,6 +484,11 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                   title: 'الديون',
                   isExpanded: _showDebts,
                   onToggle: () => setState(() => _showDebts = !_showDebts),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.add_circle, color: Colors.red, size: 22),
+                    tooltip: 'إضافة دين',
+                    onPressed: _showAddDebtDialog,
+                  ),
                   content: () => (_data!['debts'] as List? ?? []).map((d) => Card(child: ListTile(
                     title: Text('\$${_toDouble(d['amount']).toStringAsFixed(2)}'),
                     subtitle: Text('${d['original_month']}/${d['original_year']} | ${d['settled'] == 1 ? 'مسوّى' : 'غير مسوّى'}'),
@@ -289,6 +523,7 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
     required bool isExpanded,
     required VoidCallback onToggle,
     required List<Widget> Function() content,
+    Widget? trailing,
   }) {
     return Column(
       children: [
@@ -300,6 +535,7 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
               children: [
                 Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                 const Spacer(),
+                if (trailing != null) ...[trailing, const SizedBox(width: 8)],
                 Icon(isExpanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down),
               ],
             ),
@@ -310,9 +546,9 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
     );
   }
 
-  Widget _infoRow(String l, String v, {Color? valueColor}) => Padding(
+  Widget _infoRow(String l, String v, {Color? valueColor, bool ltr = false}) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 3),
-    child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text(l, style: const TextStyle(fontSize: 13)), Text(v, style: TextStyle(fontWeight: FontWeight.bold, color: valueColor, fontSize: 13))]),
+    child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text(l, style: const TextStyle(fontSize: 13)), Text(v, style: TextStyle(fontWeight: FontWeight.bold, color: valueColor, fontSize: 13), textDirection: ltr ? TextDirection.ltr : null)]),
   );
 
   Widget _chip(String? s) {

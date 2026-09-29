@@ -2,7 +2,8 @@ const initSqlJs = require('sql.js');
 const fs = require('fs');
 const path = require('path');
 
-const DB_PATH = path.join(__dirname, '..', 'electricity.db');
+// The path is overridable so tests can run against a throwaway database instead of live data.
+const DB_PATH = process.env.ELECTRICITY_DB || path.join(__dirname, '..', 'electricity.db');
 let sqlDb = null;
 let db = null;
 
@@ -130,9 +131,45 @@ async function initDatabase() {
       settled_at TEXT DEFAULT (datetime('now','+3 hours')),
       created_at TEXT DEFAULT (datetime('now','localtime'))
     );
+    CREATE TABLE IF NOT EXISTS collector_balances (
+      collector_id INTEGER PRIMARY KEY REFERENCES users(id),
+      opening_balance REAL DEFAULT 0,
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
+    );
+    CREATE TABLE IF NOT EXISTS collector_settlements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      collector_id INTEGER REFERENCES users(id),
+      amount REAL NOT NULL,
+      note TEXT,
+      received_at TEXT DEFAULT (datetime('now','+3 hours')),
+      created_at TEXT DEFAULT (datetime('now','localtime'))
+    );
+    -- Every closed receipt gets a row here, attributed to the person who actually took the
+    -- money. Previously a collection was only visible as invoices.paid and was credited to
+    -- readings.collector_id (whoever took the reading), so an admin-closed receipt landed in an
+    -- arbitrary collector's account and a collector could never be settled for their own work.
+    CREATE TABLE IF NOT EXISTS receipt_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      invoice_id INTEGER REFERENCES invoices(id),
+      subscriber_id INTEGER REFERENCES subscribers(id),
+      collector_id INTEGER REFERENCES users(id),
+      amount REAL NOT NULL,
+      source TEXT DEFAULT 'collector',
+      note TEXT,
+      paid_at TEXT DEFAULT (datetime('now','localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_receipt_payments_collector ON receipt_payments(collector_id);
+    CREATE INDEX IF NOT EXISTS idx_receipt_payments_invoice ON receipt_payments(invoice_id);
   `);
 
   try { dbModule.run('ALTER TABLE users ADD COLUMN zone TEXT'); } catch(e) {}
+  // The office ("المكتب") is modelled as a collector account so that receipts closed by the
+  // admin show up in the collectors list with their own balance and a تسوية button.
+  try { dbModule.run('ALTER TABLE users ADD COLUMN is_office INTEGER DEFAULT 0'); } catch(e) {}
+  // Special invoices ("فواتير خاصة") carry their own prices and ignore the pricing table.
+  try { dbModule.run('ALTER TABLE invoices ADD COLUMN is_special INTEGER DEFAULT 0'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE invoices ADD COLUMN special_subscription REAL'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE invoices ADD COLUMN special_kwh_rate REAL'); } catch(e) {}
   try { dbModule.exec(`
     CREATE TABLE IF NOT EXISTS zones (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,9 +206,52 @@ async function initDatabase() {
   try { dbModule.run('ALTER TABLE debts ADD COLUMN original_month INTEGER'); } catch(e) {}
   try { dbModule.run('ALTER TABLE debts ADD COLUMN original_year INTEGER'); } catch(e) {}
   try { dbModule.run('ALTER TABLE debts ADD COLUMN parent_debt_id INTEGER REFERENCES debts(id)'); } catch(e) {}
+  try { dbModule.run("ALTER TABLE debts ADD COLUMN note TEXT DEFAULT ''"); } catch(e) {}
   try { dbModule.run("ALTER TABLE subscribers ADD COLUMN neighborhood TEXT DEFAULT ''"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE subscribers ADD COLUMN phone TEXT DEFAULT ''"); } catch(e) {}
+  try { dbModule.run("UPDATE subscribers SET phone = '' WHERE phone IS NULL"); } catch(e) {}
   try { dbModule.run("ALTER TABLE subscribers ADD COLUMN initial_reading REAL DEFAULT 0"); } catch(e) {}
   try { dbModule.run("ALTER TABLE readings ADD COLUMN photo_uri TEXT"); } catch(e) {}
+  // Audit trail for admin counter corrections and offline client replay de-duplication
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS reading_corrections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reading_id INTEGER REFERENCES readings(id),
+      subscriber_id INTEGER REFERENCES subscribers(id),
+      old_reading REAL,
+      new_reading REAL,
+      old_consumption REAL,
+      new_consumption REAL,
+      reason TEXT,
+      corrected_by INTEGER REFERENCES users(id),
+      corrected_by_name TEXT,
+      invoice_adjusted INTEGER DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+  `); } catch(e) {}
+  // "العداد الحالي قبل القراءة" (readings.old_reading) can now be corrected too. Existing rows
+  // use old_reading/new_reading for the corrected *new* counter, so the pre-reading counter is
+  // stored separately to keep the audit unambiguous.
+  try { dbModule.run('ALTER TABLE reading_corrections ADD COLUMN was_old_reading REAL'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE reading_corrections ADD COLUMN now_old_reading REAL'); } catch(e) {}
+  try { dbModule.run('CREATE INDEX IF NOT EXISTS idx_reading_corrections_reading ON reading_corrections(reading_id)'); } catch(e) {}
+  // Offline outbox de-duplication: a replayed queued op is applied at most once
+  try { dbModule.run("ALTER TABLE readings ADD COLUMN client_op_id TEXT"); } catch(e) {}
+  try { dbModule.run('CREATE UNIQUE INDEX IF NOT EXISTS idx_readings_client_op ON readings(client_op_id)'); } catch(e) {}
+  normalizeStoredDates();
+  repairMeterNumbers();
+  canonicalizeAmperes();
+  backfillReceiptPayments();
+  // Generic idempotency ledger for offline outbox replays (payments, debt settlement, annual reads)
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS client_operations (
+      op_id TEXT PRIMARY KEY,
+      kind TEXT,
+      user_id INTEGER,
+      response TEXT,
+      created_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+  `); } catch(e) {}
   try { dbModule.run("ALTER TABLE invoices ADD COLUMN invoice_number INTEGER"); } catch(e) {}
   try { dbModule.run("ALTER TABLE subscribers ADD COLUMN meter_number TEXT DEFAULT ''"); } catch(e) {}
   // Flag existing subscribers without meter_number for admin
@@ -181,6 +261,10 @@ async function initDatabase() {
   try { dbModule.run("ALTER TABLE invoices ADD COLUMN original_amount REAL"); } catch(e) {}
   // Set original_amount = total for existing rows where it's NULL
   try { dbModule.run("UPDATE invoices SET original_amount = total WHERE original_amount IS NULL"); } catch(e) {}
+  // Invoices are created as drafts (issued=0) and become visible to collectors only after the admin
+  // runs "إصدار الفواتير". Existing invoices default to issued=1 so they keep appearing.
+  try { dbModule.run("ALTER TABLE invoices ADD COLUMN issued INTEGER DEFAULT 1"); } catch(e) {}
+  try { dbModule.run("UPDATE invoices SET issued = 1 WHERE issued IS NULL"); } catch(e) {}
   try { dbModule.run(`
     CREATE TABLE IF NOT EXISTS discounts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -262,6 +346,36 @@ async function initDatabase() {
   try { dbModule.run('ALTER TABLE oil_changes ADD COLUMN generator_id INTEGER REFERENCES generators(id)'); } catch(e) {}
   try { dbModule.run('ALTER TABLE oil_changes ADD COLUMN motor_number INTEGER DEFAULT 1'); } catch(e) {}
 
+  // Installation value on subscriber (قيمة التركيب) — paid=1 means no pending install payment
+  try { dbModule.run("ALTER TABLE subscribers ADD COLUMN installation_value REAL DEFAULT 0"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE subscribers ADD COLUMN installation_paid INTEGER DEFAULT 1"); } catch(e) {}
+  try { dbModule.run("UPDATE subscribers SET installation_paid = 1 WHERE installation_paid IS NULL"); } catch(e) {}
+  try { dbModule.run("UPDATE subscribers SET installation_value = 0 WHERE installation_value IS NULL"); } catch(e) {}
+
+  // Generator maintenance entries (صيانة المولدات) — mirrors oil_changes
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS generator_maintenance (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      zone TEXT NOT NULL,
+      cost REAL NOT NULL,
+      date TEXT,
+      notes TEXT,
+      generator_id INTEGER REFERENCES generators(id),
+      motor_number INTEGER DEFAULT 1,
+      created_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+  `); } catch(e) {}
+
+  // Custom motor names (admin can rename موتور 1 / موتور 2 per generator)
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS generator_motor_names (
+      generator_id INTEGER NOT NULL REFERENCES generators(id),
+      motor_number INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      PRIMARY KEY (generator_id, motor_number)
+    )
+  `); } catch(e) {}
+
   try { dbModule.run(`
     CREATE TABLE IF NOT EXISTS general_expense_categories (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -307,6 +421,38 @@ async function initDatabase() {
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )
   `); } catch(e) {}
+  try { dbModule.run("ALTER TABLE annual_subscribers ADD COLUMN start_date TEXT"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE annual_subscribers ADD COLUMN monthly_rate REAL DEFAULT 0"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE annual_subscriber_payments ADD COLUMN collector_id INTEGER"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE annual_subscribers ADD COLUMN past_counter REAL DEFAULT 0"); } catch(e) {}
+  try { dbModule.run("ALTER TABLE annual_subscribers ADD COLUMN current_counter REAL DEFAULT 0"); } catch(e) {}
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS annual_subscriber_readings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subscriber_id INTEGER NOT NULL REFERENCES annual_subscribers(id),
+      counter REAL NOT NULL,
+      reading_date TEXT,
+      year INTEGER,
+      collector_id INTEGER,
+      notes TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
+  try { dbModule.run("ALTER TABLE annual_subscriber_readings ADD COLUMN client_op_id TEXT"); } catch(e) {}
+  try { dbModule.run('CREATE UNIQUE INDEX IF NOT EXISTS idx_annual_readings_client_op ON annual_subscriber_readings(client_op_id)'); } catch(e) {}
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS annual_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      zone_id INTEGER REFERENCES zones(id),
+      kind TEXT NOT NULL,
+      amount REAL NOT NULL,
+      month INTEGER,
+      year INTEGER,
+      notes TEXT,
+      entry_date TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `); } catch(e) {}
 
   // Remove old ampere tiers that no longer exist
   const oldAmperes = ['1A', '2A', '3A', '5A'];
@@ -316,9 +462,16 @@ async function initDatabase() {
     }
   }
 
-  // Migrate subscribers with old/legacy ampere values to a valid default
+  // Migrate subscribers with old/legacy ampere values to a valid default.
+  // These must be matched as LITERALS. CAST(ampere AS INTEGER) is a prefix parse in SQLite:
+  // CAST('3x20' AS INTEGER) = 3 and CAST('3x100A' AS INTEGER) = 3, so the old cast-based test
+  // matched every legitimate three-phase meter and rewrote them all to '10A' on every boot.
   try {
-    const legacySubs = dbModule.all('SELECT id, ampere FROM subscribers WHERE ampere IN (?, ?, ?, ?) OR CAST(ampere AS INTEGER) IN (1, 2, 3, 5)', ['1A', '2A', '3A', '5A']);
+    const legacySubs = dbModule.all(
+      `SELECT id, ampere FROM subscribers
+       WHERE (typeof(ampere) IN ('integer', 'real') AND ampere IN (1, 2, 3, 5))
+          OR TRIM(ampere) IN ('1', '2', '3', '5', '1A', '2A', '3A', '5A', '1a', '2a', '3a', '5a')
+          OR UPPER(TRIM(ampere)) IN ('1A', '2A', '3A', '5A')`);
     for (const s of legacySubs) {
       dbModule.run('UPDATE subscribers SET ampere = ? WHERE id = ?', ['10A', s.id]);
     }
@@ -336,8 +489,158 @@ async function initDatabase() {
   return dbModule;
 }
 
+/**
+ * Meter codes are "<letter>/<number>", e.g. "ح/56". A bug composed the code twice, so rows were
+ * saved as "ح/56/56". Collapse the exact-duplication case back to "ح/56" in both meter_number and
+ * neighborhood. Codes whose halves disagree are left untouched rather than guessed at.
+ */
+function repairMeterNumbers() {
+  let rows;
+  try {
+    rows = dbModule.all(
+      "SELECT id, meter_number, neighborhood FROM subscribers WHERE meter_number LIKE '%/%/%' OR neighborhood LIKE '%/%/%'");
+  } catch (e) { return; }
+  for (const row of rows) {
+    for (const [col, value] of [['meter_number', row.meter_number], ['neighborhood', row.neighborhood]]) {
+      if (!value) continue;
+      const m = /^([\u0600-\u06FF]+)\s*[\/\\]\s*(\d+)\s*[\/\\]\s*(\d+)\s*$/.exec(String(value).trim());
+      // Only fix the unambiguous "same number twice" case.
+      if (!m || m[2] !== m[3]) continue;
+      const fixed = m[1] + '/' + m[2];
+      if (fixed !== String(value).trim()) {
+        try { dbModule.run(`UPDATE subscribers SET ${col} = ? WHERE id = ?`, [fixed, row.id]); } catch (e) {}
+      }
+    }
+  }
+}
+
 function getDb() {
   return dbModule;
+}
+
+/**
+ * Stores meter types in one canonical shape so they always match a pricing tier.
+ * "3x20" / "3X20A" / "3*32" all become "3×20A" / "3×32A". Runs once per boot and is a no-op when
+ * the data is already canonical.
+ */
+function canonicalizeAmperes() {
+  let rows;
+  try {
+    rows = dbModule.all("SELECT id, ampere FROM subscribers WHERE ampere IS NOT NULL AND TRIM(ampere) <> ''");
+  } catch (e) { return; }
+  const canonical = new Set([
+    '6A','10A','16A','20A','25A','32A','35A','40A','50A',
+    '3×10A','3×16A','3×20A','3×32A','3×40A','3×50A','3×60A','3×80A','3×100A',
+  ]);
+  for (const row of rows) {
+    const current = String(row.ampere).trim();
+    if (canonical.has(current)) continue;
+    let t = current.toUpperCase().replace(/[أإآ]/g, 'ا');
+    t = t.replace(/3[\s\-_/.]*(?:PHASE|PH|P|طور|ف)[\s\-_/.]*/i, '3X');
+    t = t.replace(/[^\d.X×*A]/g, '');
+    let fixed = null;
+    const m3 = /^3[X×*](\d+(?:\.\d+)?)A?$/.exec(t);
+    if (m3) fixed = '3×' + Math.round(parseFloat(m3[1])) + 'A';
+    if (!fixed) {
+      const m1 = /^(\d+(?:\.\d+)?)A?$/.exec(t);
+      if (m1) fixed = Math.round(parseFloat(m1[1])) + 'A';
+    }
+    if (fixed && fixed !== current) {
+      try { dbModule.run('UPDATE subscribers SET ampere = ? WHERE id = ?', [fixed, row.id]); } catch (e) {}
+    }
+  }
+}
+
+/**
+ * Gives every collector the account they should already have had.
+ *
+ * Money used to be attributed through readings.collector_id, so collectors who took a reading
+ * but were paid by somebody else lost the credit. This moves the existing invoices.paid onto the
+ * receipt ledger, attributed to the reading's collector, so current balances do not jump when the
+ * new attribution rule takes effect.
+ */
+function backfillReceiptPayments() {
+  // Make sure the office account exists before anything is booked against it.
+  try { require('./lib/collections').getOfficeId(dbModule); } catch (e) {}
+
+  let rows;
+  try {
+    rows = dbModule.all(
+      `SELECT i.id AS invoice_id, i.subscriber_id, i.paid, r.collector_id, r.month, r.year
+       FROM invoices i
+       JOIN readings r ON i.reading_id = r.id
+       WHERE COALESCE(i.paid, 0) > 0`);
+  } catch (e) { return; }
+  for (const row of rows) {
+    if (!row.collector_id) continue;
+    let already = 0;
+    try {
+      already = dbModule.get(
+        'SELECT COALESCE(SUM(amount), 0) as t FROM receipt_payments WHERE invoice_id = ?',
+        [row.invoice_id]
+      ).t || 0;
+    } catch (e) { continue; }
+    // Only top up what the ledger does not know about yet, so repeated boots never double count.
+    const missing = parseFloat(row.paid) - parseFloat(already);
+    if (missing <= 0) continue;
+    try {
+      dbModule.run(
+        `INSERT INTO receipt_payments (invoice_id, subscriber_id, collector_id, amount, source, note, paid_at)
+         VALUES (?, ?, ?, ?, 'legacy', ?, ?)`,
+        [row.invoice_id, row.subscriber_id, row.collector_id, missing,
+         'ترحيل تلقائي', `${row.month}/${row.year}`]
+      );
+    } catch (e) {}
+  }
+}
+
+/**
+ * Repairs date text that reports cannot read. Every month/year report filters with
+ * strftime('%m', date), which returns NULL for anything that is not exactly YYYY-MM-DD, so a
+ * row like "2026-9-1" or "1/9/2026" was stored happily and then vanished from every summary.
+ * Runs on every boot; it is a no-op once the data is clean.
+ */
+function normalizeStoredDates() {
+  const { normalizeDate, normalizeReadingDate } = require('./utils/date');
+  const tables = [
+    ['fuel_entries', 'id', 'date'],
+    ['oil_changes', 'id', 'date'],
+    ['generator_maintenance', 'id', 'date'],
+    ['general_expenses', 'id', 'date'],
+    ['annual_entries', 'id', 'entry_date'],
+    ['annual_subscriber_payments', 'id', 'payment_date'],
+  ];
+  for (const [table, idCol, dateCol] of tables) {
+    let rows;
+    try {
+      rows = dbModule.all(
+        `SELECT ${idCol} AS rid, ${dateCol} AS raw FROM ${table} WHERE ${dateCol} IS NOT NULL AND TRIM(${dateCol}) <> ''`);
+    } catch (e) { continue; }
+    for (const row of rows) {
+      const fixed = normalizeDate(row.raw);
+      const current = String(row.raw).trim();
+      // Already canonical: leave it alone.
+      if (fixed === current) continue;
+      if (fixed === null) {
+        // Unreadable and unrecoverable: store NULL rather than poison every report.
+        try { dbModule.run(`UPDATE ${table} SET ${dateCol} = NULL WHERE ${idCol} = ?`, [row.rid]); } catch (e) {}
+        continue;
+      }
+      try { dbModule.run(`UPDATE ${table} SET ${dateCol} = ? WHERE ${idCol} = ?`, [fixed, row.rid]); } catch (e) {}
+    }
+  }
+
+  // Readings become YYYY-MM-DD inside the 25-30 window of their own month/year. Older builds
+  // stored DD/MM/YYYY, which strftime cannot read either.
+  try {
+    const rows = dbModule.all('SELECT id, date, month, year FROM readings WHERE date IS NOT NULL AND TRIM(date) <> \'\'');
+    for (const row of rows) {
+      const fixed = normalizeReadingDate(row.date, row.month, row.year);
+      if (fixed && fixed !== String(row.date).trim()) {
+        dbModule.run('UPDATE readings SET date = ? WHERE id = ?', [fixed, row.id]);
+      }
+    }
+  } catch (e) { /* table may not exist yet on a brand new database */ }
 }
 
 module.exports = { getDb, initDatabase };

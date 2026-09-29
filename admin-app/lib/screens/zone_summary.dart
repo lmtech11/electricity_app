@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 import '../services/api_service.dart';
+import '../services/summary_pdf.dart';
 import '../widgets/month_year_filter.dart';
 
 double _toDouble(dynamic v) => double.tryParse(v?.toString() ?? '') ?? 0.0;
@@ -32,7 +36,7 @@ class _ZoneSummaryState extends State<ZoneSummary> {
     setState(() => _loading = true);
     try {
       final results = await Future.wait([
-        ApiService.getAnnualReport(_arabicZone, _filterYear),
+        ApiService.getAnnualReport(_arabicZone, _filterYear, month: _filterMonth),
         ApiService.getDebts(zone: _arabicZone),
       ]);
       if (mounted) setState(() {
@@ -60,6 +64,11 @@ class _ZoneSummaryState extends State<ZoneSummary> {
     return total;
   }
 
+  Map<String, dynamic>? get _monthDetail {
+    if (_report == null) return null;
+    return _report!['month_detail'] as Map<String, dynamic>?;
+  }
+
   @override
   Widget build(BuildContext context) => _loading
       ? const Center(child: CircularProgressIndicator())
@@ -69,15 +78,126 @@ class _ZoneSummaryState extends State<ZoneSummary> {
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.all(16),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              MonthYearFilter(initialMonth: _filterMonth, initialYear: _filterYear,
-                onChanged: (m, y) { _filterMonth = m; _filterYear = y; _load(); }),
+              Row(children: [
+                Expanded(
+                  child: MonthYearFilter(initialMonth: _filterMonth, initialYear: _filterYear,
+                    onChanged: (m, y) { _filterMonth = m; _filterYear = y; _load(); }),
+                ),
+                const SizedBox(width: 8),
+                if (_filterMonth != null)
+                  IconButton(
+                    onPressed: _exportPdf,
+                    icon: const Icon(Icons.picture_as_pdf, color: Colors.red),
+                    tooltip: 'طباعة الملخص',
+                  ),
+              ]),
               const SizedBox(height: 16),
               _buildSummaryCard(),
+              if (_filterMonth != null) ...[
+                const SizedBox(height: 16),
+                _buildMonthDetail(),
+              ],
               const SizedBox(height: 24),
-              _buildChart(),
             ]),
           ),
         );
+
+  Future<void> _exportPdf() async {
+    final arabicFont = pw.Font.ttf(await rootBundle.load('assets/fonts/Amiri-Regular.ttf'));
+    final arabicBold = pw.Font.ttf(await rootBundle.load('assets/fonts/Amiri-Bold.ttf'));
+    final pdf = buildZoneSummaryPdf(
+      baseFont: arabicFont,
+      boldFont: arabicBold,
+      zoneName: _arabicZone,
+      year: _filterYear,
+      monthLabel: _filterMonth != null ? _arabicMonths[_filterMonth!] : null,
+      currentMonth: _currentMonth,
+      monthDetail: _monthDetail,
+      openDebts: _openDebts,
+    );
+    await Printing.layoutPdf(onLayout: (format) => pdf.save());
+  }
+
+  Widget _sectionLabel(String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Text(text, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+    );
+  }
+
+  Widget _plainRow(String label, String value, {bool bold = false, Color? color}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Text(label, style: TextStyle(fontSize: 13, color: Colors.grey[800])),
+        Text(value, style: TextStyle(fontSize: 13, fontWeight: bold ? FontWeight.bold : FontWeight.w600, color: color)),
+      ]),
+    );
+  }
+
+  Widget _buildMonthDetail() {
+    final detail = _monthDetail;
+    if (detail == null) return const SizedBox();
+    final gen = (detail['general_by_category'] as List<dynamic>? ?? []);
+    final fuel = (detail['fuel_by_generator'] as List<dynamic>? ?? []);
+    final oil = (detail['oil_by_motor'] as List<dynamic>? ?? []);
+    final maint = (detail['maintenance_by_motor'] as List<dynamic>? ?? []);
+    final entries = (detail['manual_entries'] as List<dynamic>? ?? []);
+    final cm = _currentMonth;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('تفاصيل الشهر', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          const Divider(),
+          if (cm != null) ...[
+            _plainRow('💵 تحصيل الفواتير:', '\$${_toDouble(cm['invoice_income']).toStringAsFixed(2)}', color: Colors.green),
+            _plainRow('📅 اشتراكات سنوية:', '\$${_toDouble(cm['annual_sub_income']).toStringAsFixed(2)}', color: Colors.green),
+            _plainRow('💸 تسوية ديون:', '\$${_toDouble(cm['debt_settlement_income']).toStringAsFixed(2)}', color: Colors.green),
+            _plainRow('📝 دخل يدوي:', '\$${_toDouble(cm['manual_income']).toStringAsFixed(2)}', color: Colors.green),
+            _plainRow('⛽ مازوت:', '\$${_toDouble(cm['fuel_expense']).toStringAsFixed(2)}', color: Colors.red),
+            _plainRow('🛢️ زيت:', '\$${_toDouble(cm['oil_expense']).toStringAsFixed(2)}', color: Colors.red),
+            _plainRow('🔧 صيانة:', '\$${_toDouble(cm['maintenance_expense']).toStringAsFixed(2)}', color: Colors.red),
+            _plainRow('🏢 مصاريف عامة:', '\$${_toDouble(cm['general_expense']).toStringAsFixed(2)}', color: Colors.red),
+            _plainRow('📝 مصروف يدوي:', '\$${_toDouble(cm['manual_expense']).toStringAsFixed(2)}', color: Colors.red),
+            const Divider(),
+          ],
+          if (gen.isNotEmpty) ...[
+            _sectionLabel('مصاريف عامة حسب الفئة'),
+            ...gen.map((g) => _plainRow(g['category']?.toString() ?? '', '\$${_toDouble(g['total']).toStringAsFixed(2)}', color: Colors.red)),
+            const Divider(),
+          ],
+          if (fuel.isNotEmpty) ...[
+            _sectionLabel('مازوت حسب المولد'),
+            ...fuel.map((f) => _plainRow(f['generator_name']?.toString() ?? '', '\$${_toDouble(f['total']).toStringAsFixed(2)}', color: Colors.red)),
+            const Divider(),
+          ],
+          if (oil.isNotEmpty) ...[
+            _sectionLabel('زيت حسب الموتور'),
+            ...oil.map((o) => _plainRow('${o['generator_name']} - موتور ${o['motor_number']}', '\$${_toDouble(o['total']).toStringAsFixed(2)}', color: Colors.red)),
+            const Divider(),
+          ],
+          if (maint.isNotEmpty) ...[
+            _sectionLabel('صيانة حسب الموتور'),
+            ...maint.map((x) => _plainRow('${x['generator_name']} - موتور ${x['motor_number']}', '\$${_toDouble(x['total']).toStringAsFixed(2)}', color: Colors.red)),
+            const Divider(),
+          ],
+          if (entries.isNotEmpty) ...[
+            _sectionLabel('قيود يدوية'),
+            ...entries.map((e) => _plainRow(
+              '${e['kind'] == 'income' ? 'دخل' : 'مصروف'}${e['notes'] != null ? ' - ${e['notes']}' : ''}',
+              '\$${_toDouble(e['amount']).toStringAsFixed(2)}',
+              color: e['kind'] == 'income' ? Colors.green : Colors.red,
+            )),
+          ],
+          if (gen.isEmpty && fuel.isEmpty && oil.isEmpty && maint.isEmpty && entries.isEmpty)
+            const Padding(padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text('لا توجد تفاصيل إضافية لهذا الشهر', style: TextStyle(color: Colors.grey))),
+        ]),
+      ),
+    );
+  }
 
   Widget _buildSummaryCard() {
     final cm = _currentMonth;
@@ -117,111 +237,4 @@ class _ZoneSummaryState extends State<ZoneSummary> {
     );
   }
 
-  Widget _buildChart() {
-    if (_report == null) return const SizedBox();
-    final months = _report!['months'] as List<dynamic>? ?? [];
-    final currentM = _filterMonth ?? DateTime.now().month;
-    final startM = currentM - 5;
-    final chartMonths = <Map<String, dynamic>>[];
-    for (int i = startM; i <= currentM; i++) {
-      final idx = i < 1 ? 1 : i;
-      for (final m in months) {
-        if (m['month'] == idx) { chartMonths.add(m as Map<String, dynamic>); break; }
-      }
-    }
-    if (chartMonths.isEmpty) return const SizedBox();
-
-    bool allZeros = true;
-    final barGroups = <BarChartGroupData>[];
-    final labels = <int, String>{};
-    for (int i = 0; i < chartMonths.length; i++) {
-      final inc = _toDouble(chartMonths[i]['total_income']);
-      final exp = _toDouble(chartMonths[i]['total_expenses']);
-      if (inc > 0 || exp > 0) allZeros = false;
-      final baseX = i * 2;
-      barGroups.add(BarChartGroupData(x: baseX, barRods: [
-        BarChartRodData(toY: inc.clamp(0, double.infinity),
-          color: Colors.green, width: 8, borderRadius: const BorderRadius.vertical(top: Radius.circular(3))),
-      ]));
-      barGroups.add(BarChartGroupData(x: baseX + 1, barRods: [
-        BarChartRodData(toY: exp.clamp(0, double.infinity),
-          color: Colors.red, width: 8, borderRadius: const BorderRadius.vertical(top: Radius.circular(3))),
-      ]));
-      labels[baseX] = _arabicMonths[chartMonths[i]['month']].substring(0, 4);
-    }
-
-    if (allZeros) {
-      return Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('التحصيل vs المصاريف - آخر 6 أشهر', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 16),
-            SizedBox(
-              height: 200,
-              child: Center(child: Text('لا توجد بيانات لهذا الشهر', style: TextStyle(color: Colors.grey[600]))),
-            ),
-          ]),
-        ),
-      );
-    }
-
-    double maxY = chartMonths.fold<double>(0, (max, m) {
-      final v = _toDouble(m['total_income']);
-      return v > max ? v : max;
-    }) * 1.3;
-    if (maxY <= 0) maxY = 10;
-
-    double calculateInterval(double maxValue) {
-      if (maxValue <= 0) return 1;
-      return maxValue / 5;
-    }
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('التحصيل vs المصاريف - آخر 6 أشهر', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 16),
-          SizedBox(
-            height: 200,
-            child: BarChart(BarChartData(
-              alignment: BarChartAlignment.spaceAround,
-              maxY: maxY,
-              barGroups: barGroups,
-              titlesData: FlTitlesData(
-                bottomTitles: AxisTitles(sideTitles: SideTitles(showTitles: true,
-                  getTitlesWidget: (v, _) {
-                    final label = labels[v.toInt()];
-                    return label != null ? Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(label, style: const TextStyle(fontSize: 10)),
-                    ) : const SizedBox();
-                  },
-                )),
-                leftTitles: AxisTitles(sideTitles: SideTitles(showTitles: true, reservedSize: 40,
-                  getTitlesWidget: (v, _) => Text('\$${v.toInt()}', style: const TextStyle(fontSize: 9)),
-                )),
-                topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
-              ),
-              borderData: FlBorderData(show: false),
-              gridData: FlGridData(show: true, drawVerticalLine: false, horizontalInterval: calculateInterval(maxY)),
-              barTouchData: BarTouchData(enabled: false),
-              groupsSpace: 8,
-            )),
-          ),
-          const SizedBox(height: 8),
-          FittedBox(child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-            _legend(Colors.green, 'التحصيل'), const SizedBox(width: 24), _legend(Colors.red, 'المصاريف'),
-          ])),
-        ]),
-      ),
-    );
-  }
-
-  Widget _legend(Color color, String label) => Row(children: [
-    Container(width: 12, height: 12, decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(2))),
-    const SizedBox(width: 4), Text(label, style: const TextStyle(fontSize: 12)),
-  ]);
 }

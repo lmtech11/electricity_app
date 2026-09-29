@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:file_picker/file_picker.dart';
 import '../services/api_service.dart';
+import '../utils/bidi.dart';
+import '../widgets/month_year_filter.dart';
 
 class SubscribersScreen extends StatefulWidget {
   const SubscribersScreen({super.key});
@@ -17,6 +19,17 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
   String? _selectedAmpere;
   String _searchQuery = '';
   final _searchController = TextEditingController();
+bool _selectionMode = false;
+final Set<int> _selectedIds = {};
+// DataTable cannot virtualize, so every row it holds is laid out. A zone-wide table can be
+// 1,200+ rows, which locks the UI thread; render a page per ampere group and let the user
+// expand a group on demand.
+static const int _groupRowCap = 100;
+final Set<String> _expandedGroups = {};
+  bool _bulking = false;
+  int? _filterMonth;
+  int _filterYear = DateTime.now().year;
+  Map<String, dynamic>? _totals;
 
   // Extract letter + number from a meter code like ت/1, ت\1, or plain 5
   (String, int) _parseMeterCode(dynamic s) {
@@ -81,13 +94,93 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
     setState(() => _loading = true);
     try {
       final subs = await ApiService.getSubscribers();
-      if (mounted) setState(() { _subscribers = subs; _loading = false; });
+      Map<String, dynamic>? totals;
+      try {
+        totals = await ApiService.getSubscribersTotals(month: _filterMonth, year: _filterYear);
+      } catch (_) {}
+      if (mounted) setState(() { _subscribers = subs; _totals = totals; _loading = false; });
     } catch (e) { if (mounted) setState(() => _loading = false); }
   }
 
   void _showDetail(dynamic subscriber) {
     final zone = subscriber['zone'] as String? ?? '';
     context.push('/admin/$zone/subscribers/${subscriber['id']}');
+  }
+
+  void _toggleSelectionMode() {
+    setState(() {
+      _selectionMode = !_selectionMode;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggleOne(int id) {
+    setState(() {
+      if (_selectedIds.contains(id)) {
+        _selectedIds.remove(id);
+      } else {
+        _selectedIds.add(id);
+      }
+    });
+  }
+
+  void _selectAllFiltered() {
+    setState(() {
+      final ids = _filteredSubscribers.map((s) => s['id'] as int).toSet();
+      final allSelected = ids.isNotEmpty && ids.every(_selectedIds.contains);
+      if (allSelected) {
+        _selectedIds.removeAll(ids);
+      } else {
+        _selectedIds.addAll(ids);
+      }
+    });
+  }
+
+  Future<void> _bulkSetStatus(bool isActive) async {
+    if (_selectedIds.isEmpty) return;
+    if (_bulking) return;
+    final count = _selectedIds.length;
+    final action = isActive ? 'تفعيل' : 'تجميد (تعطيل)';
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: Text(action),
+          content: Text('هل تريد ${isActive ? 'إعادة تفعيل' : 'تجميد'} $count مشترك؟'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(isActive ? 'تفعيل الكل' : 'تجميد الكل'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirm != true) return;
+    setState(() => _bulking = true);
+    try {
+      await ApiService.bulkUpdateSubscribers(_selectedIds.toList(), isActive);
+      if (!mounted) return;
+      setState(() {
+        _selectedIds.clear();
+        _selectionMode = false;
+        _bulking = false;
+      });
+      _load();
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('تم ${isActive ? 'تفعيل' : 'تجميد'} $count مشترك بنجاح'),
+        backgroundColor: Colors.green,
+      ));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _bulking = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(e.toString().replaceFirst('Exception: ', '')),
+        backgroundColor: Colors.red,
+      ));
+    }
   }
 
   Widget _photoIcon(dynamic s) {
@@ -292,6 +385,12 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
       title: const Text('المشتركون'),
       actions: [
         IconButton(
+          icon: Icon(_selectionMode ? Icons.close : Icons.checklist),
+          tooltip: _selectionMode ? 'إنهاء التحديد' : 'تحديد متعدد / تجميد جماعي',
+          color: _selectionMode ? Colors.orange : null,
+          onPressed: _toggleSelectionMode,
+        ),
+        IconButton(
           icon: const Icon(Icons.file_upload),
           tooltip: 'استيراد من Excel',
           onPressed: _showImportDialog,
@@ -299,54 +398,137 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
       ],
     ),
     body: Column(children: [
-      Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(children: [
-          Row(children: [
-            Expanded(child: _buildDropdown(
-              label: 'الحي',
-              value: _selectedNeighborhood,
-              onTap: _showNeighborhoodPicker,
-            )),
-            const SizedBox(width: 12),
-            Expanded(child: _buildDropdown(
-              label: 'الأمبير',
-              value: _selectedAmpere,
-              onTap: _showAmperePicker,
-            )),
-          ]),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _searchController,
-            decoration: InputDecoration(
-              hintText: 'ابحث بالاسم...',
-              prefixIcon: const Icon(Icons.search),
-              suffixIcon: _searchQuery.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(Icons.clear),
-                      onPressed: () {
-                        _searchController.clear();
-                        setState(() => _searchQuery = '');
-                      },
-                    )
-                  : null,
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-              isDense: true,
-              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      Expanded(child: Column(children: [
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(children: [
+            Row(children: [
+              Expanded(child: _buildDropdown(
+                label: 'الحي',
+                value: _selectedNeighborhood,
+                onTap: _showNeighborhoodPicker,
+              )),
+              const SizedBox(width: 12),
+              Expanded(child: _buildDropdown(
+                label: 'الأمبير',
+                value: _selectedAmpere,
+                onTap: _showAmperePicker,
+              )),
+            ]),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _searchController,
+              decoration: InputDecoration(
+                hintText: 'ابحث بالاسم...',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _searchQuery.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.clear),
+                        onPressed: () {
+                          _searchController.clear();
+                          setState(() => _searchQuery = '');
+                        },
+                      )
+                    : null,
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              ),
+              onChanged: (v) => setState(() => _searchQuery = v),
             ),
-            onChanged: (v) => setState(() => _searchQuery = v),
-          ),
-        ]),
-      ),
-      Expanded(child: _loading ? const Center(child: CircularProgressIndicator()) : RefreshIndicator(
-        onRefresh: _load,
-        child: LayoutBuilder(builder: (ctx, c) {
-          if (c.maxWidth >= 600) return _buildDesktop();
-          return _buildMobile();
-        }),
-      )),
+            const SizedBox(height: 10),
+            SizedBox(width: double.infinity, child: MonthYearFilter(
+              initialMonth: _filterMonth, initialYear: _filterYear,
+              onChanged: (m, y) { _filterMonth = m; _filterYear = y; _load(); },
+            )),
+            const SizedBox(height: 10),
+            _buildTotalsCards(),
+          ]),
+        ),
+        Expanded(child: _loading ? const Center(child: CircularProgressIndicator()) : RefreshIndicator(
+          onRefresh: _load,
+          child: LayoutBuilder(builder: (ctx, c) {
+            if (c.maxWidth >= 600) return _buildDesktop();
+            return _buildMobile();
+          }),
+        )),
+      ])),
+      if (_selectionMode) _buildSelectionBar(),
     ]),
   ));
+
+  Widget _buildTotalsCards() {
+    final totals = _totals;
+    return Row(children: [
+      Expanded(child: _totalCard(
+        icon: Icons.bolt,
+        color: const Color(0xFF0D47A1),
+        label: 'مجموع الكيلوات المستهلكة',
+        value: totals != null ? '${(double.tryParse(totals['total_consumption']?.toString() ?? '') ?? 0).toStringAsFixed(1)} ك' : '--',
+      )),
+      const SizedBox(width: 10),
+      Expanded(child: _totalCard(
+        icon: Icons.payments,
+        color: Colors.green.shade800,
+        label: 'مجموع الاشتراك الشهري',
+        value: totals != null ? '\$${(double.tryParse(totals['total_monthly_rate']?.toString() ?? '') ?? 0).toStringAsFixed(2)}' : '--',
+      )),
+    ]);
+  }
+
+  Widget _totalCard({required IconData icon, required Color color, required String label, required String value}) {
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withOpacity(0.3)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(icon, color: color, size: 18),
+          const SizedBox(width: 6),
+          Expanded(child: Text(label, style: TextStyle(fontSize: 11, color: Colors.grey[700]))),
+        ]),
+        const SizedBox(height: 6),
+        Text(value, style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: color)),
+      ]),
+    );
+  }
+
+  Widget _buildSelectionBar() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(color: Colors.white, boxShadow: const [
+        BoxShadow(color: Color(0x22000000), blurRadius: 6),
+      ]),
+      child: _bulking
+          ? const Center(child: Padding(padding: EdgeInsets.all(8), child: CircularProgressIndicator()))
+          : Row(children: [
+              Text('محدد: ${_selectedIds.length}', style: const TextStyle(fontWeight: FontWeight.bold)),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: _selectAllFiltered,
+                icon: const Icon(Icons.select_all, size: 18),
+                label: const Text('تحديد الكل'),
+              ),
+              const SizedBox(width: 4),
+              ElevatedButton.icon(
+                onPressed: _selectedIds.isEmpty ? null : () => _bulkSetStatus(false),
+                icon: const Icon(Icons.block, size: 18),
+                label: const Text('تجميد'),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+              ),
+              const SizedBox(width: 8),
+              ElevatedButton.icon(
+                onPressed: _selectedIds.isEmpty ? null : () => _bulkSetStatus(true),
+                icon: const Icon(Icons.check_circle, size: 18),
+                label: const Text('تفعيل'),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white),
+              ),
+            ]),
+    );
+  }
 
   Widget _buildDropdown({required String label, required String? value, required VoidCallback onTap}) {
     return Column(
@@ -383,28 +565,56 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: grouped.entries.map((e) {
+        final expanded = _expandedGroups.contains(e.key);
+        final rows = expanded ? e.value : e.value.take(_groupRowCap).toList();
+        final hidden = e.value.length - rows.length;
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: Text('أمبير ${e.key} - \$${((e.value.first['monthly_rate'] as num?) ?? 0).toStringAsFixed(2)}/شهر', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
+            child: Text('أمبير ${e.key} - \$${((e.value.first['monthly_rate'] as num?) ?? 0).toStringAsFixed(2)}/شهر (${e.value.length})', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
           ),
-          MouseRegion(cursor: SystemMouseCursors.click, child: Card(child:           DataTable(columns: const [
-            DataColumn(label: Text('الاسم')), DataColumn(label: Text('المنطقة')), DataColumn(label: Text('المنطقة/الحي')),
-            DataColumn(label: Text('الأمبير')),
-            DataColumn(label: Text('الحالة')), DataColumn(label: Text('الصورة')), DataColumn(label: Text('الديون')), DataColumn(label: Text('')),
-          ], rows: e.value.map((s) => DataRow(
-            onSelectChanged: (_) => _showDetail(s),
+          MouseRegion(cursor: SystemMouseCursors.click, child:          Card(child:          DataTable(columns: [
+            if (_selectionMode) const DataColumn(label: Text('')),
+            const DataColumn(label: Text('الاسم')), DataColumn(label: Text('المنطقة')), DataColumn(label: Text('المنطقة/الحي')),
+            const DataColumn(label: Text('الأمبير')), DataColumn(label: Text('الهاتف')),
+            const DataColumn(label: Text('الحالة')), DataColumn(label: Text('الصورة')), DataColumn(label: Text('الديون')), DataColumn(label: Text('')),
+          ], rows: rows.map((s) => DataRow(
+            selected: _selectedIds.contains(s['id']),
+            onSelectChanged: _selectionMode
+                ? (_) => _toggleOne(s['id'])
+                : (_) => _showDetail(s),
             cells: [
+              if (_selectionMode)
+                DataCell(Checkbox(
+                  value: _selectedIds.contains(s['id']),
+                  onChanged: (_) => _toggleOne(s['id']),
+                )),
               DataCell(Text(s['name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0D47A1)))),
               DataCell(Text(s['zone'] ?? '')),
               DataCell(Text(s['neighborhood'] ?? '')),
               DataCell(Text((s['ampere'] as String?) ?? '')),
+              DataCell(Text((s['phone'] as String?) ?? '', textDirection: TextDirection.ltr)),
               DataCell(Chip(label: Text(s['is_active'] == 1 ? 'نشط' : 'غير نشط', style: const TextStyle(color: Colors.white, fontSize: 10)), backgroundColor: s['is_active'] == 1 ? Colors.green : Colors.grey, padding: EdgeInsets.zero, materialTapTargetSize: MaterialTapTargetSize.shrinkWrap)),
               DataCell(_photoIcon(s)),
               DataCell(Text('\$${((s['debtTotal'] as num?) ?? 0).toStringAsFixed(2)}', style: TextStyle(color: (s['debtTotal'] ?? 0) > 0 ? Colors.red : null))),
               DataCell(TextButton(onPressed: () => _showDetail(s), child: const Text('تفاصيل'))),
             ],
           )).toList()))),
+          if (hidden > 0 || expanded)
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: TextButton.icon(
+                icon: Icon(expanded ? Icons.unfold_less : Icons.unfold_more, size: 18),
+                label: Text(expanded ? 'عرض أقل' : 'عرض الباقي ($hidden)'),
+                onPressed: () => setState(() {
+                  if (expanded) {
+                    _expandedGroups.remove(e.key);
+                  } else {
+                    _expandedGroups.add(e.key);
+                  }
+                }),
+              ),
+            ),
           const SizedBox(height: 16),
         ]);
       }).toList()),
@@ -423,14 +633,21 @@ class _SubscribersScreenState extends State<SubscribersScreen> {
           padding: const EdgeInsets.symmetric(vertical: 8),
           child: Text('أمبير ${e.key} - \$${((e.value.first['monthly_rate'] as num?) ?? 0).toStringAsFixed(2)}/شهر', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
         ),
-        ...e.value.map((s) => MouseRegion(cursor: SystemMouseCursors.click, child: Card(child: ListTile(
-          onTap: () => _showDetail(s),
+        ...e.value.map((s) => MouseRegion(cursor: SystemMouseCursors.click, child: Card(
+          color: _selectedIds.contains(s['id']) ? const Color(0xFFE3F2FD) : null,
+          child: ListTile(
+          onTap: _selectionMode ? () => _toggleOne(s['id']) : () => _showDetail(s),
+          leading: _selectionMode
+              ? Checkbox(value: _selectedIds.contains(s['id']), onChanged: (_) => _toggleOne(s['id']))
+              : null,
           title: Text(s['name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold)),
           subtitle: Text.rich(TextSpan(children: [
             TextSpan(text: '${s['zone'] ?? ''}'),
             if (s['neighborhood'] != null && (s['neighborhood'] as String).isNotEmpty)
               TextSpan(text: ' | ${s['neighborhood']}'),
             TextSpan(text: ' | ${(s['ampere'] as String?) ?? ''}'),
+            if ((s['phone'] as String? ?? '').isNotEmpty)
+              WidgetSpan(alignment: PlaceholderAlignment.middle, child: Padding(padding: const EdgeInsets.only(left: 4), child: Text(labelledLtr('هاتف', s['phone'] as String?), textDirection: TextDirection.ltr))),
           ])),
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
             if ((s['debtTotal'] ?? 0) > 0)

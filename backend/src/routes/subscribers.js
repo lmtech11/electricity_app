@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
+const { billingPeriod } = require('../utils/period');
 const multer = require('multer');
 const XLSX = require('xlsx');
 const fs = require('fs');
@@ -13,7 +14,6 @@ router.post('/import-excel', auth, upload.single('file'), (req, res) => {
     const db = getDb();
     const { ampere, zone } = req.body;
     if (!req.file) return res.status(400).json({ error: 'الملف مطلوب' });
-    if (!ampere) return res.status(400).json({ error: 'الأمبير مطلوب' });
     if (!zone) return res.status(400).json({ error: 'المنطقة مطلوبة' });
 
     const zoneRow = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
@@ -48,12 +48,33 @@ router.post('/import-excel', auth, upload.single('file'), (req, res) => {
       const letter = getVal(row, 0, 'letter', 'Letter', 'الحرف', 'حرف');
       const numCode = getVal(row, 1, 'number code', 'number_code', 'numCode', 'NumCode', 'رقم الكود', 'كود');
       const name = getVal(row, 2, 'name', 'Name', 'NAME', 'الاسم', 'اسم');
+      // Ampere column: named headers only. A bare phase-count ("phases" / "الطور") is NOT ampere.
+      const rowAmpere = getVal(row, 6, 'ampere', 'Ampere', 'AMPERE', 'Amp', 'Amps', 'الأمبير', 'أمبير', 'الحمولة', 'الامبير');
+      // Separate phase-count column, used to build "3xN" when ampere has no phase marker.
+      const rowPhases = getVal(row, 7, 'phases', 'Phases', 'phase', 'الطور', 'طور', 'أطوار', 'الطوار');
       const pastCounter = parseFloat(getVal(row, 3, 'past counter', 'past_counter', 'Past_Counter', 'العداد القديم', 'old counter').replace(/[^0-9.]/g, '')) || 0;
       const newCounter = parseFloat(getVal(row, 4, 'new counter', 'new_counter', 'New_Counter', 'العداد الجديد', 'new Counter').replace(/[^0-9.]/g, '')) || 0;
       const debts = parseFloat(getVal(row, 5, 'debts', 'Debts', 'الديون', 'دين', 'debt').replace(/[^0-9.]/g, '')) || 0;
 
       if (!letter || !numCode || !name) {
         errors.push(`الصف ${i + 2}: الحرف ورقم الكود والاسم مطلوبان`);
+        continue;
+      }
+
+      // Prefer the row's own ampere from Excel. If it carries no phase marker but the row declares
+      // a three-phase count, build "3xN" from the row ampere; otherwise from the selected default.
+      let finalAmpere = normAmpere(rowAmpere);
+      const isThreePhase = /^(3|ثلاثي|ثلاثية|ثلاث\b)/i.test(String(rowPhases).trim());
+      if (!finalAmpere && isThreePhase) {
+        const base = normAmpere(rowAmpere);
+        if (base) finalAmpere = '3×' + base;
+      }
+      if (!finalAmpere) {
+        const base = normAmpere(ampere);
+        if (base) finalAmpere = isThreePhase && !/^3[×x*]/.test(base) ? '3×' + base : base;
+      }
+      if (!finalAmpere) {
+        errors.push(`الصف ${i + 2}: الأمبير مطلوب (أضف عمود أمبير أو اختر الأمبير الافتراضي)`);
         continue;
       }
 
@@ -64,7 +85,7 @@ router.post('/import-excel', auth, upload.single('file'), (req, res) => {
       const subId = db.insert(
         `INSERT INTO subscribers (name, address, zone, zone_id, ampere, neighborhood, meter_number, initial_reading)
          VALUES (?, '', ?, ?, ?, ?, ?, ?)`,
-        [name, zone, zoneId, ampere, fullCode, fullCode, initialReading]
+        [name, zone, zoneId, finalAmpere, fullCode, fullCode, initialReading]
       );
 
       if (debts > 0) {
@@ -91,6 +112,28 @@ function toNum(v) {
   if (typeof v === 'number') return v;
   const n = parseFloat(v);
   return isNaN(n) ? 0 : n;
+}
+
+function normAmpere(v) {
+  if (v == null) return '';
+  const s = String(v).trim();
+  if (!s) return '';
+  // Sanitized form: uppercase, Arabic alef normalized, keep only digits and phase markers.
+  let t = s.toUpperCase().replace(/[أإآ]/g, 'ا');
+  // Expand written phase forms BEFORE stripping letters, otherwise the digits merge:
+  // "3 phase 16A", "3-PH-16", "3طور16" -> "3X16"
+  t = t.replace(/3[\s\-_/.]*(?:PHASE|PH|P|طور|ف)[\s\-_/.]*/i, '3X');
+  t = t.replace(/[^\d.X×*A]/g, '');
+  if (!t) return '';
+  // Three-phase must be matched FIRST so "3x10" / "3X10A" / "3*10" never collapses into "10A".
+  const m3 = /^3[X×*](\d+(?:\.\d+)?)A?$/.exec(t);
+  if (m3) return '3×' + Math.round(parseFloat(m3[1])) + 'A';
+  // Single phase: plain number, optionally suffixed with A ("10", "10A", "16 A").
+  const m1 = /^(\d+(?:\.\d+)?)A?$/.exec(t);
+  if (m1) return Math.round(parseFloat(m1[1])) + 'A';
+  // Unrecognized text: return '' so the caller falls back to the default ampere instead of
+  // storing junk that would never match a pricing tier.
+  return '';
 }
 
 function ampToStr(v) {
@@ -139,6 +182,98 @@ function castInvoice(i) {
   };
 }
 
+// --- list performance -------------------------------------------------------
+// The list routes used to run 3-4 queries PER SUBSCRIBER, which meant ~4,600 round trips
+// through the sql.js bridge for a single zone page and a 1.7-2.0s load. Everything below
+// collapses that into a constant number of set-based queries.
+
+// The pricing table is tiny (one row per zone x ampere), so load it once and index it,
+// instead of querying it once per subscriber.
+function pricingIndex(db) {
+  const index = new Map();
+  for (const row of db.all('SELECT zone, ampere, monthly_rate FROM pricing')) {
+    index.set(row.zone + '|' + row.ampere, toNum(row.monthly_rate));
+  }
+  return index;
+}
+
+function pricingZoneOf(zone) {
+  return zone === 'barouk' ? 'الباروك' : zone === 'baissour' ? 'بيصور' : zone;
+}
+
+// LEFT JOIN that replaces the per-subscriber "SUM of unpaid debts" query.
+const DEBT_JOIN = `
+  LEFT JOIN (
+    SELECT subscriber_id, COALESCE(SUM(amount), 0) AS total
+    FROM debts WHERE settled = 0 GROUP BY subscriber_id
+  ) d ON d.subscriber_id = s.id`;
+
+const INJECT_KEYS = ['debtTotal', 'hasReadingThisMonth', 'x_rid'];
+
+// The main list query carries the subscriber row, the aggregated debt total, an optional
+// "already read this period" flag, and the id of the most recent reading. The reading itself
+// is fetched separately (see lastReadingIndex) so that EVERY readings column survives -- an
+// explicit column list would silently drop fields such as client_op_id.
+function buildListQuery(where, params, wantHasReading, period) {
+  let sql = `SELECT s.*, d.total AS debtTotal, lr.id AS x_rid
+     FROM subscribers s
+     ${DEBT_JOIN}
+     LEFT JOIN (
+       SELECT id, subscriber_id, ROW_NUMBER() OVER (PARTITION BY subscriber_id ORDER BY id DESC) AS rn
+       FROM readings
+     ) lr ON lr.subscriber_id = s.id AND lr.rn = 1`;
+  if (wantHasReading) {
+    sql += ` LEFT JOIN (SELECT DISTINCT subscriber_id FROM readings WHERE month = ? AND year = ?) hr
+             ON hr.subscriber_id = s.id`;
+    sql = sql.replace('d.total AS debtTotal', 'd.total AS debtTotal, hr.subscriber_id AS hasReadingThisMonth');
+    params = [period.month, period.year, ...params];
+  }
+  sql += where;
+  return { sql, params };
+}
+
+// Most recent reading per subscriber for the same subscriber set, in one query.
+// Scoped with a sub-select rather than a big IN (...) list to stay well under
+// SQLite's bound-parameter limit.
+function lastReadingIndex(db, where, params) {
+  const index = new Map();
+  const sql = `SELECT * FROM (
+      SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.subscriber_id ORDER BY r.id DESC) AS rn
+      FROM readings r
+    ) WHERE rn = 1
+      AND subscriber_id IN (SELECT s.id FROM subscribers s ${where})`;
+  for (const r of db.all(sql, params)) {
+    const reading = { ...r };
+    delete reading.rn;
+    index.set(r.subscriber_id, castReading(reading));
+  }
+  return index;
+}
+
+function mapSubscriberRow(row, pricing, lastReadings, wantHasReading) {
+  const sub = { ...row };
+  const debtTotal = toNum(sub.debtTotal);
+  const hasReadingThisMonth = !!sub.hasReadingThisMonth;
+  for (const k of INJECT_KEYS) delete sub[k];
+
+  const out = castSubscriber(sub);
+  const rate = pricing.get(pricingZoneOf(sub.zone) + '|' + ampToStr(sub.ampere));
+  out.monthly_rate = rate === undefined ? 0 : rate;
+  out.debtTotal = debtTotal;
+  out.lastReading = lastReadings.get(sub.id) || null;
+  if (wantHasReading) out.hasReadingThisMonth = hasReadingThisMonth;
+  return out;
+}
+
+// One-shot list load: 3 queries total regardless of subscriber count.
+function loadSubscriberList(db, where, params, order, wantHasReading, period) {
+  const q = buildListQuery(where, params, wantHasReading, period);
+  const rows = db.all(q.sql + order, q.params);
+  const lastReadings = lastReadingIndex(db, where, params);
+  const pricing = pricingIndex(db);
+  return rows.map(r => mapSubscriberRow(r, pricing, lastReadings, wantHasReading));
+}
+
 function castDebt(d) {
   if (!d) return d;
   return {
@@ -154,26 +289,16 @@ router.get('/', auth, (req, res) => {
   try {
     const db = getDb();
     const { zone, status, search, neighborhood } = req.query;
-    let sql = 'SELECT s.* FROM subscribers s WHERE 1=1';
+    let where = ' WHERE 1=1';
     const params = [];
-    if (zone) { sql += ' AND s.zone = ?'; params.push(zone); }
-    if (status === 'active') { sql += ' AND s.is_active = 1'; }
-    if (status === 'inactive') { sql += ' AND s.is_active = 0'; }
-    if (status === 'debt') { sql += ' AND s.id IN (SELECT DISTINCT d.subscriber_id FROM debts d WHERE d.settled = 0)'; }
-    if (search) { sql += ' AND s.name LIKE ?'; params.push(`%${search}%`); }
-    if (neighborhood) { sql += ' AND s.neighborhood LIKE ?'; params.push(`%${neighborhood}%`); }
-    sql += ' ORDER BY s.name';
+    if (zone) { where += ' AND s.zone = ?'; params.push(zone); }
+    if (status === 'active') { where += ' AND s.is_active = 1'; }
+    if (status === 'inactive') { where += ' AND s.is_active = 0'; }
+    if (status === 'debt') { where += ' AND s.id IN (SELECT DISTINCT subscriber_id FROM debts d WHERE d.settled = 0)'; }
+    if (search) { where += ' AND s.name LIKE ?'; params.push(`%${search}%`); }
+    if (neighborhood) { where += ' AND s.neighborhood LIKE ?'; params.push(`%${neighborhood}%`); }
 
-    const subscribers = db.all(sql, params);
-    const enriched = subscribers.map(sub => {
-      const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
-      const ampereStr = ampToStr(sub.ampere);
-      const pricing = db.get('SELECT monthly_rate FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereStr]);
-      const debtTotal = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0', [sub.id]).total);
-      const lastReading = db.get('SELECT * FROM readings WHERE subscriber_id = ? ORDER BY id DESC LIMIT 1', [sub.id]);
-      return { ...castSubscriber(sub), monthly_rate: pricing ? pricing.monthly_rate : 0, debtTotal, lastReading: lastReading ? castReading(lastReading) : null };
-    });
-    res.json(enriched);
+    res.json(loadSubscriberList(db, where, params, ' ORDER BY s.name', false, null));
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -181,29 +306,19 @@ router.get('/zone/:zone', auth, (req, res) => {
   try {
     const db = getDb();
     const { zone } = req.params;
-    let sql = 'SELECT s.* FROM subscribers s WHERE s.zone = ? AND s.is_active = 1';
+    let where = ` WHERE s.zone = ?
+      AND (s.is_active = 1 OR s.id IN (SELECT DISTINCT subscriber_id FROM debts WHERE settled = 0))`;
     const params = [zone];
     const hoodInput = req.query.neighborhood || (req.user.role === 'collector' ? req.user.neighborhood : '');
     if (hoodInput) {
       const hoods = String(hoodInput).split(',').map(h => h.trim()).filter(Boolean);
       if (hoods.length > 0) {
         const col = "substr(coalesce(s.neighborhood, s.meter_number, ''), 1, instr(coalesce(s.neighborhood, s.meter_number, ''), '/') - 1)";
-        sql += hoods.length === 1 ? ` AND ${col} = ?` : ` AND ${col} IN (${hoods.map(() => '?').join(',')})`;
+        where += hoods.length === 1 ? ` AND ${col} = ?` : ` AND ${col} IN (${hoods.map(() => '?').join(',')})`;
         params.push(...hoods);
       }
     }
-    sql += ' ORDER BY s.name';
-    const subscribers = db.all(sql, params);
-    const enriched = subscribers.map(sub => {
-      const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
-      const ampereStr = ampToStr(sub.ampere);
-      const pricing = db.get('SELECT monthly_rate FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereStr]);
-      const hasReading = db.get('SELECT id FROM readings WHERE subscriber_id = ? AND month = ? AND year = ?', [sub.id, new Date().getMonth() + 1, new Date().getFullYear()]);
-      const lastReading = db.get('SELECT * FROM readings WHERE subscriber_id = ? ORDER BY id DESC LIMIT 1', [sub.id]);
-      const debtTotal = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0', [sub.id]).total);
-      return { ...castSubscriber(sub), monthly_rate: pricing ? pricing.monthly_rate : 0, hasReadingThisMonth: !!hasReading, lastReading: lastReading ? castReading(lastReading) : null, debtTotal };
-    });
-    res.json(enriched);
+    res.json(loadSubscriberList(db, where, params, ' ORDER BY s.name', true, billingPeriod()));
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -218,6 +333,72 @@ router.get('/hoods', auth, (req, res) => {
     `, zone ? [zone] : []);
     const hoods = rows.map(r => r.hood).filter(Boolean).sort();
     res.json({ hoods });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+router.get('/totals', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { zone, month, year } = req.query;
+    const m = parseInt(month, 10);
+    const y = parseInt(year, 10);
+    let sql = 'SELECT s.id, s.zone, s.ampere, s.monthly_rate FROM subscribers s WHERE s.is_active = 1';
+    const params = [];
+    if (zone) { sql += ' AND s.zone = ?'; params.push(zone); }
+    const subs = db.all(sql, params);
+    // One pricing lookup for the whole page instead of one per subscriber.
+    const pricing = pricingIndex(db);
+    let fee = 0;
+    for (const s of subs) {
+      const rate = pricing.get(pricingZoneOf(s.zone) + '|' + ampToStr(s.ampere));
+      fee += rate === undefined ? toNum(s.monthly_rate) : rate;
+    }
+    // الكيلوات المستهلكة must follow what the collector actually recorded, not stay 0 just
+    // because no month/year was requested. With no period, fall back to the newest period
+    // that has readings; also expose the all-time total.
+    let consumption = 0;
+    let withReadings = 0;
+    let cumulative = 0;
+    const scope = ' FROM readings r JOIN subscribers s ON r.subscriber_id = s.id WHERE s.is_active = 1';
+    const scopeZone = zone ? ' AND s.zone = ?' : '';
+    const scopeArgs = zone ? [zone] : [];
+    cumulative = toNum(db.get('SELECT COALESCE(SUM(r.consumption), 0) as c' + scope + scopeZone, scopeArgs).c);
+
+    let cm = m;
+    let cy = y;
+    if (!cm || !cy) {
+      // Default to the current billing period (the one collectors are reading into).
+      const current = billingPeriod();
+      const hasCurrent = db.get(
+        'SELECT 1 as ok' + scope + ' AND r.month = ? AND r.year = ?' + scopeZone + ' LIMIT 1',
+        [current.month, current.year, ...scopeArgs]
+      );
+      if (hasCurrent) {
+        cm = current.month;
+        cy = current.year;
+      } else {
+        // Nothing collected yet for this period: show the newest period that has readings.
+        const latest = db.get('SELECT r.month as m, r.year as y' + scope + scopeZone + ' ORDER BY r.year DESC, r.month DESC LIMIT 1', scopeArgs);
+        if (latest) { cm = latest.m; cy = latest.y; }
+      }
+    }
+    if (cm && cy) {
+      const row = db.get('SELECT COALESCE(SUM(r.consumption), 0) as c, COUNT(*) as n' + scope + ' AND r.month = ? AND r.year = ?' + scopeZone, [cm, cy, ...scopeArgs]);
+      consumption = toNum(row.c);
+      withReadings = row.n;
+    }
+    const round2 = (v) => Math.round(v * 100) / 100;
+    res.json({
+      counted: subs.length,
+      total_monthly_rate: round2(fee),
+      total_consumption: round2(consumption),
+      cumulative_consumption: round2(cumulative),
+      with_readings: withReadings,
+      month: cm || null,
+      year: cy || null,
+      requested_month: m || null,
+      requested_year: y || null,
+    });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -243,6 +424,7 @@ router.get('/:id', auth, (req, res) => {
       id: sub.id,
       name: sub.name,
       ampere: ampereStr,
+      phone: sub.phone || '',
       address: sub.address,
       neighborhood: sub.neighborhood,
       zone_name: zoneName,
@@ -250,6 +432,8 @@ router.get('/:id', auth, (req, res) => {
       monthly_rate: monthlyRateFromPricing,
       total_debt: debtTotal,
       is_active: toNum(sub.is_active),
+      installation_value: toNum(sub.installation_value),
+      installation_paid: toNum(sub.installation_paid),
       readings,
       invoices,
       debts,
@@ -261,18 +445,24 @@ router.get('/:id', auth, (req, res) => {
 router.post('/', auth, (req, res) => {
   try {
     const db = getDb();
-    const { name, address, zone, ampere, neighborhood, initial_reading, meter_number } = req.body;
-    if (!name || !zone || !ampere || !address) return res.status(400).json({ error: 'الاسم والمنطقة والأمبير والعنوان مطلوبة' });
+    const { name, address, zone, ampere, neighborhood, initial_reading, meter_number, phone, installation_value, installation_paid } = req.body;
+    if (!name || !zone || !ampere) return res.status(400).json({ error: 'الاسم والمنطقة والأمبير مطلوبة' });
     const reading = toNum(initial_reading);
     if (initial_reading !== undefined && (reading < 0 || isNaN(reading))) return res.status(400).json({ error: 'الرجاء إدخال قراءة العداد الابتدائية' });
 
-    const baseName = (neighborhood || '').trim();
+    // The client may send the neighborhood either as the bare letter ("ح") or already composed
+    // ("ح/56"). Strip any trailing "/<digits>" so the code is composed exactly once below.
+    // Without this, a fully composed neighborhood produced "ح/56/56".
+    const rawBase = (neighborhood || '').trim();
+    const baseName = rawBase.replace(/\s*[\/\\]\s*\d+\s*$/, '').trim();
     let finalNeighborhood = baseName;
     let meterNumber = '';
 
     if (baseName) {
-      // Extract a number the admin may have provided (letter/number) -> otherwise auto-assign
-      const m = /^[\u0600-\u06FF]+\s*[\/\\]\s*(\d+)\s*$/.exec((meter_number || '').trim());
+      // Extract a number the admin may have provided (letter/number) -> otherwise auto-assign.
+      // Accept both the composed form and a bare number, since the admin may type either.
+      const supplied = (meter_number || '').trim();
+      const m = /^[\u0600-\u06FF]+\s*[\/\\]\s*(\d+)\s*$/.exec(supplied) || /^\s*(\d+)\s*$/.exec(supplied);
       const requestedNumber = m ? parseInt(m[1], 10) : null;
 
       let number = null;
@@ -297,8 +487,28 @@ router.post('/', auth, (req, res) => {
     const z = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
     if (z) zoneId = z.id;
 
-    const id = db.insert('INSERT INTO subscribers (name, address, zone, zone_id, ampere, monthly_rate, neighborhood, initial_reading, meter_number) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)', [name, address, zone, zoneId, ampere, finalNeighborhood, reading, meterNumber]);
+    const id = db.insert('INSERT INTO subscribers (name, address, zone, zone_id, ampere, monthly_rate, neighborhood, initial_reading, meter_number, phone, installation_value, installation_paid) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)', [name, address || '', zone, zoneId, normAmpere(ampere) || '10A', finalNeighborhood, reading, meterNumber, phone || '', toNum(installation_value), installation_paid === undefined ? 1 : (installation_paid ? 1 : 0)]);
     res.json({ id, name, neighborhood: finalNeighborhood, meter_number: meterNumber, message: 'تمت الإضافة - الحي: ' + finalNeighborhood });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+router.put('/bulk-status', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { ids, is_active } = req.body;
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500) {
+      return res.status(400).json({ error: 'قائمة المشتركين مطلوبة' });
+    }
+    if (is_active === undefined || is_active === null) {
+      return res.status(400).json({ error: 'الحالة مطلوبة' });
+    }
+    const statusVal = is_active ? 1 : 0;
+    for (const id of ids) {
+      const n = parseInt(id, 10);
+      if (isNaN(n)) continue;
+      db.run('UPDATE subscribers SET is_active = ? WHERE id = ?', [statusVal, n]);
+    }
+    res.json({ success: true, updated: ids.length, is_active: statusVal });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -306,7 +516,7 @@ router.put('/:id', auth, (req, res) => {
   try {
     const db = getDb();
     const { id } = req.params;
-    const { name, address, zone, ampere, monthly_rate, is_active, neighborhood, initial_reading, meter_number } = req.body;
+    const { name, address, zone, ampere, monthly_rate, is_active, neighborhood, initial_reading, meter_number, phone, installation_value, installation_paid } = req.body;
     let zoneId = null;
     if (zone) {
       const z = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
@@ -317,8 +527,43 @@ router.put('/:id', auth, (req, res) => {
       const dup = db.get('SELECT id FROM subscribers WHERE meter_number = ? AND zone = ? AND id != ?', [meter_number, zone, id]);
       if (dup) return res.status(400).json({ error: 'رقم العداد موجود مسبقاً لهذه المنطقة' });
     }
-    db.run('UPDATE subscribers SET name=?, address=?, zone=?, zone_id=?, ampere=?, monthly_rate=?, is_active=?, neighborhood=?, initial_reading=?, meter_number=? WHERE id=?', [name, address, zone, zoneId, ampere, monthly_rate, is_active ?? 1, neighborhood || '', toNum(initial_reading), meter_number || '', id]);
+    if (installation_value !== undefined) {
+      db.run('UPDATE subscribers SET installation_value = ? WHERE id = ?', [toNum(installation_value), id]);
+    }
+    if (installation_paid !== undefined) {
+      db.run('UPDATE subscribers SET installation_paid = ? WHERE id = ?', [installation_paid ? 1 : 0, id]);
+    }
+    // Partial update: only the fields actually sent are written, so a caller that just wants to
+    // change العداد الحالي cannot wipe the subscriber's name, zone, phone, etc.
+    const sets = [];
+    const params = [];
+    const put = (col, value) => { sets.push(col + ' = ?'); params.push(value); };
+    if (name !== undefined) put('name', name);
+    if (address !== undefined) put('address', address);
+    if (zone !== undefined) { put('zone', zone); put('zone_id', zoneId); }
+      if (ampere !== undefined) put('ampere', normAmpere(ampere) || '10A');
+    if (monthly_rate !== undefined) put('monthly_rate', monthly_rate);
+    if (is_active !== undefined) put('is_active', is_active ?? 1);
+    if (neighborhood !== undefined) put('neighborhood', neighborhood || '');
+    if (initial_reading !== undefined) put('initial_reading', toNum(initial_reading));
+    if (meter_number !== undefined) put('meter_number', meter_number || '');
+    if (phone !== undefined) put('phone', phone || '');
+    if (sets.length > 0) {
+      db.run('UPDATE subscribers SET ' + sets.join(', ') + ' WHERE id = ?', [...params, id]);
+    }
     res.json({ message: 'تم التحديث' });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+router.put('/:id/phone', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { id } = req.params;
+    const { phone } = req.body;
+    const sub = db.get('SELECT id FROM subscribers WHERE id = ?', [id]);
+    if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
+    db.run('UPDATE subscribers SET phone = ? WHERE id = ?', [String(phone || '').trim(), id]);
+    res.json({ message: 'تم تحديث رقم الهاتف', phone: String(phone || '').trim() });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 

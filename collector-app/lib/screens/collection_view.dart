@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/subscriber.dart';
 import '../services/api_service.dart';
+import '../utils/billing_period.dart';
 import 'collect_screen.dart';
 
 class CollectionView extends StatefulWidget {
@@ -18,11 +19,37 @@ class CollectionViewState extends State<CollectionView> {
   bool _loading = true;
   String? _error;
   String? _statusFilter;
-  int _month = DateTime.now().month;
-  int _year = DateTime.now().year;
+  late int _month;
+  late int _year;
+  final _searchController = TextEditingController();
+  String _searchQuery = '';
 
   @override
-  void initState() { super.initState(); load(); }
+  void initState() {
+    super.initState();
+    final period = BillingPeriod.forCollection();
+    _month = period.month;
+    _year = period.year;
+    load();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  List<dynamic> get _filteredInvoices {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return _invoices;
+    return _invoices.where((i) {
+      final name = (i['subscriber_name'] ?? '').toString().toLowerCase();
+      final meter = (i['meter_number'] ?? '').toString().toLowerCase();
+      return name.contains(q) || meter.contains(q);
+    }).toList();
+  }
+
+  bool get _inDebtorsTab => _statusFilter == 'debtors';
 
   Future<void> load() async {
     if (!mounted) return;
@@ -33,7 +60,8 @@ class CollectionViewState extends State<CollectionView> {
         month: _month,
         year: _year,
         neighborhood: widget.neighborhood.isNotEmpty ? widget.neighborhood : null,
-        status: _statusFilter,
+        status: _inDebtorsTab ? null : _statusFilter,
+        debtors: _inDebtorsTab ? true : null,
       );
       if (!mounted) return;
       setState(() {
@@ -56,6 +84,8 @@ class CollectionViewState extends State<CollectionView> {
       ampere: (inv['ampere'] as String? ?? '0A'),
       meterNumber: (inv['meter_number'] ?? '').toString(),
       monthlyRate: (inv['total'] as num?)?.toDouble() ?? 0,
+      isActive: inv['is_debt_only'] != null ? 0 : ((inv['is_active'] as num?)?.toInt() ?? 1),
+      debtTotal: (inv['debt_total'] as num?)?.toDouble(),
     );
     Navigator.push(context, MaterialPageRoute(
       builder: (_) => CollectScreen(
@@ -82,26 +112,119 @@ class CollectionViewState extends State<CollectionView> {
       onRefresh: load,
       child: Column(children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+          child: _buildPeriodPicker(),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
           child: _buildSummaryRow(),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: _buildSearchBar(),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
           child: _buildStatusTabs(),
         ),
-        Expanded(child: _invoices.isEmpty
-            ? const Center(child: Text('لا توجد فواتير لهذا الشهر في حيّك', style: TextStyle(color: Colors.grey)))
+        Expanded(child: _filteredInvoices.isEmpty
+            ? (_invoices.isEmpty
+                ? Center(child: _inDebtorsTab
+                    ? const Text('لا توجد ديون على المشتركين المجمدين', style: TextStyle(color: Colors.grey))
+                    : const Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                        Text('لا توجد فواتير لهذا الشهر في حيّك', style: TextStyle(color: Colors.grey)),
+                        SizedBox(height: 8),
+                        Text('تظهر الفواتير بعد تسجيل القراءة وتوليد الفواتير وإصدارها من الإدارة', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                      ]))
+                : const Center(child: Text('لا توجد نتائج مطابقة للبحث', style: TextStyle(color: Colors.grey))))
             : ListView.builder(
                 padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                itemCount: _invoices.length,
-                itemBuilder: (ctx, i) => _buildInvoiceCard(_invoices[i]),
+                itemCount: _filteredInvoices.length,
+                itemBuilder: (ctx, i) => _buildInvoiceCard(_filteredInvoices[i]),
               )),
       ]),
     );
   }
 
+  Widget _buildPeriodPicker() {
+    final now = DateTime.now();
+    final years = [now.year + 1, now.year, now.year - 1, now.year - 2];
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(color: const Color(0xFFE3F2FD), borderRadius: BorderRadius.circular(8), border: Border.all(color: const Color(0xFF0D47A1).withOpacity(0.3))),
+      child: Row(children: [
+        Icon(Icons.calendar_month, color: Color(0xFF0D47A1), size: 20),
+        const SizedBox(width: 8),
+        Expanded(
+          child: DropdownButtonFormField<int>(
+            value: _month,
+            isDense: true,
+            decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 8), border: OutlineInputBorder()),
+            items: List.generate(12, (i) => DropdownMenuItem(value: i + 1, child: Text(BillingPeriod.arabicMonths[i + 1], style: const TextStyle(fontSize: 13)))),
+            onChanged: (v) { if (v != null) { setState(() => _month = v); load(); } },
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: DropdownButtonFormField<int>(
+            value: years.contains(_year) ? _year : now.year,
+            isDense: true,
+            decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 8), border: OutlineInputBorder()),
+            items: years.map((y) => DropdownMenuItem(value: y, child: Text('$y', style: const TextStyle(fontSize: 13), textDirection: TextDirection.ltr))).toList(),
+            onChanged: (v) { if (v != null) { setState(() => _year = v); load(); } },
+          ),
+        ),
+        const SizedBox(width: 8),
+        Tooltip(
+          message: 'الشهر الحالي',
+          child: IconButton(
+            icon: const Icon(Icons.refresh, size: 20, color: Color(0xFF0D47A1)),
+            onPressed: () {
+              final p = BillingPeriod.forCollection();
+              setState(() { _month = p.month; _year = p.year; });
+              load();
+            },
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _buildSearchBar() {
+    return TextField(
+      controller: _searchController,
+      onChanged: (v) => setState(() => _searchQuery = v),
+      decoration: InputDecoration(
+        hintText: 'ابحث باسم المشترك أو رقم العداد...',
+        prefixIcon: const Icon(Icons.search),
+        suffixIcon: _searchQuery.isNotEmpty
+            ? IconButton(
+                icon: const Icon(Icons.clear),
+                onPressed: () {
+                  _searchController.clear();
+                  setState(() => _searchQuery = '');
+                },
+              )
+            : null,
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+        filled: true,
+        fillColor: Colors.grey[100],
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(vertical: 10),
+      ),
+    );
+  }
+
   Widget _buildSummaryRow() {
     int cnt(dynamic s, String k) => ((s as Map<String, dynamic>?)?[k] as num?)?.toInt() ?? 0;
+    if (_inDebtorsTab) {
+      final totalDebt = _invoices.fold<double>(0, (sum, i) => sum + ((i['debt_total'] as num?)?.toDouble() ?? 0));
+      return Row(children: [
+        Expanded(child: _summaryCard('عدد المجمدين', Colors.red, _invoices.length)),
+        const SizedBox(width: 6),
+        Expanded(child: _summaryCard('إجمالي الديون', Colors.red, totalDebt.toInt())),
+      ]);
+    }
     return Row(children: [
       Expanded(child: _summaryCard('مدفوعة', Colors.green, cnt(_summary?['paid'], 'count'))),
       const SizedBox(width: 6),
@@ -129,28 +252,36 @@ class CollectionViewState extends State<CollectionView> {
       ('مدفوعة', 'paid'),
       ('جزئية', 'partial'),
       ('غير مدفوعة', 'debt'),
+      ('الديون', 'debtors'),
     ];
-    return Row(children: tabs.map((t) {
-      final selected = _statusFilter == t.$2;
-      return Expanded(child: GestureDetector(
-        onTap: () { setState(() => _statusFilter = t.$2); load(); },
-        child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: 2),
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          decoration: BoxDecoration(
-            color: selected ? const Color(0xFF0D47A1) : Colors.grey[100],
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: selected ? const Color(0xFF0D47A1) : Colors.grey[300]!),
+    return Wrap(
+      spacing: 4,
+      runSpacing: 4,
+      children: tabs.map((t) {
+        final selected = _statusFilter == t.$2;
+        final isDebtors = t.$2 == 'debtors';
+        final base = isDebtors ? Colors.red : const Color(0xFF0D47A1);
+        return GestureDetector(
+          onTap: () { setState(() => _statusFilter = t.$2); load(); },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: selected ? base : Colors.grey[100],
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: selected ? base : Colors.grey[300]!),
+            ),
+            child: Text(t.$1, textAlign: TextAlign.center, style: TextStyle(
+              fontSize: 12, fontWeight: FontWeight.bold, color: selected ? Colors.white : Colors.grey[600],
+            )),
           ),
-          child: Text(t.$1, textAlign: TextAlign.center, style: TextStyle(
-            fontSize: 12, fontWeight: FontWeight.bold, color: selected ? Colors.white : Colors.grey[600],
-          )),
-        ),
-      ));
-    }).toList());
+        );
+      }).toList(),
+    );
   }
 
   Widget _buildInvoiceCard(dynamic inv) {
+    final isDebtOnly = inv['is_debt_only'] != null && inv['is_debt_only'] == 1;
+    if (isDebtOnly) return _buildDebtCard(inv);
     final status = (inv['status'] ?? '').toString();
     final total = (inv['total'] as num?)?.toDouble() ?? 0;
     final paid = (inv['paid'] as num?)?.toDouble() ?? 0;
@@ -184,6 +315,45 @@ class CollectionViewState extends State<CollectionView> {
                 backgroundColor: remaining > 0 ? const Color(0xFF0D47A1) : Colors.green,
                 foregroundColor: Colors.white,
               ),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _buildDebtCard(dynamic inv) {
+    final total = (inv['debt_total'] as num?)?.toDouble() ?? (inv['total'] as num?)?.toDouble() ?? 0;
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8), side: const BorderSide(color: Colors.red, width: 1)),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Expanded(child: Text(inv['subscriber_name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(color: Colors.red.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
+              child: const Text('مجمد', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.red)),
+            ),
+          ]),
+          const SizedBox(height: 2),
+          Text('عداد: ${inv['meter_number'] ?? ''}', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+          const Divider(height: 12),
+          Row(children: [
+            Expanded(child: _amountCol('الدين', total, Colors.red)),
+            const Expanded(child: SizedBox()),
+            const Expanded(child: SizedBox()),
+          ]),
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: () => _openCollect(inv),
+              icon: const Icon(Icons.monetization_on, size: 18),
+              label: const Text('جباية / تسوية الدين'),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
             ),
           ),
         ]),

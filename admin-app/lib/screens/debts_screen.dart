@@ -14,11 +14,17 @@ class _DebtsScreenState extends State<DebtsScreen> {
   bool _loading = true;
   double _totalDebt = 0;
   String? _filterZone;
+  String? _filterNeighborhood;
   int? _filterMonth;
   int _filterYear = lebanonNow.year;
+  final _searchController = TextEditingController();
+  String _searchQuery = '';
 
   @override
   void initState() { super.initState(); _load(); }
+
+  @override
+  void dispose() { _searchController.dispose(); super.dispose(); }
 
   Future<void> _load() async {
     setState(() => _loading = true);
@@ -31,6 +37,40 @@ class _DebtsScreenState extends State<DebtsScreen> {
       });
     } catch (e) { if (mounted) setState(() => _loading = false); }
   }
+
+  List<String> get _neighborhoods {
+    final set = <String>{};
+    for (final d in _debts) {
+      final n = d['neighborhood'] as String? ?? '';
+      if (n.isNotEmpty) {
+        final base = n.split(RegExp(r'[/\\]')).first.trim();
+        if (base.isNotEmpty) set.add(base);
+      }
+    }
+    final list = set.toList();
+    list.sort();
+    return list;
+  }
+
+  String _baseNeighborhood(dynamic d) =>
+    ((d['neighborhood'] as String? ?? '').split(RegExp(r'[/\\]')).first).trim();
+
+  bool _matchesNeighborhood(dynamic d) {
+    if (_filterNeighborhood == null || _filterNeighborhood!.isEmpty) return true;
+    return _baseNeighborhood(d) == _filterNeighborhood;
+  }
+
+  bool _matchesSearch(dynamic d) {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    final name = ((d['subscriber_name'] as String? ?? '') + ' ' + (d['neighborhood'] as String? ?? '')).toLowerCase();
+    return name.contains(q);
+  }
+
+  bool _isFrozen(dynamic d) => (d['is_active'] as num?)?.toInt() == 0;
+
+  List<dynamic> get _activeDebts => _debts.where((d) => !_isFrozen(d) && _matchesNeighborhood(d) && _matchesSearch(d)).toList();
+  List<dynamic> get _frozenDebts => _debts.where((d) => _isFrozen(d) && _matchesNeighborhood(d) && _matchesSearch(d)).toList();
 
   Future<void> _settle(int id) async {
     final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
@@ -76,7 +116,7 @@ class _DebtsScreenState extends State<DebtsScreen> {
         const Text('إجمالي الديون غير المسوّاة:', style: TextStyle(fontSize: 16)),
         Text('\$${_totalDebt.toStringAsFixed(2)}', style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Colors.red)),
       ]))),
-      Padding(padding: const EdgeInsets.fromLTRB(12, 4, 12, 0), child: MonthYearFilter(
+      Padding(padding: const EdgeInsets.fromLTRB(12, 4, 12, 4), child: MonthYearFilter(
         initialMonth: _filterMonth, initialYear: _filterYear,
         onChanged: (m, y) { _filterMonth = m; _filterYear = y; _load(); },
       )),
@@ -87,7 +127,25 @@ class _DebtsScreenState extends State<DebtsScreen> {
             DropdownMenuItem<String?>(value: 'الباروك', child: Text('الباروك')),
             DropdownMenuItem<String?>(value: 'بيصور', child: Text('بيصور')),
           ], onChanged: (v) { _filterZone = v; _load(); })),
+        SizedBox(width: 140, child: DropdownButtonFormField<String?>(initialValue: _filterNeighborhood, decoration: const InputDecoration(labelText: 'الحي', border: OutlineInputBorder(), isDense: true),
+          items: [
+            const DropdownMenuItem<String?>(value: null, child: Text('الكل')),
+            ..._neighborhoods.map((n) => DropdownMenuItem<String?>(value: n, child: Text(n))),
+          ], onChanged: (v) => setState(() => _filterNeighborhood = v))),
       ])),
+      Padding(padding: const EdgeInsets.fromLTRB(12, 8, 12, 0), child: TextField(
+        controller: _searchController,
+        onChanged: (v) => setState(() => _searchQuery = v),
+        decoration: InputDecoration(
+          hintText: 'ابحث بالاسم أو الحي...',
+          prefixIcon: const Icon(Icons.search),
+          suffixIcon: _searchQuery.isNotEmpty
+              ? IconButton(icon: const Icon(Icons.clear), onPressed: () { _searchController.clear(); setState(() => _searchQuery = ''); })
+              : null,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+          filled: true, fillColor: Colors.grey[100], isDense: true,
+        ),
+      )),
       Expanded(child: LayoutBuilder(builder: (ctx, c) {
         if (c.maxWidth >= 600) return _buildDesktop();
         return _buildMobile();
@@ -96,12 +154,26 @@ class _DebtsScreenState extends State<DebtsScreen> {
   ));
 
   Widget _buildDesktop() {
-    if (_debts.isEmpty) return const Center(child: Text('لا توجد ديون مفتوحة', style: TextStyle(color: Colors.grey)));
-    return Card(margin: const EdgeInsets.symmetric(horizontal: 16), child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: DataTable(columns: const [
-      DataColumn(label: Text('المشترك')), DataColumn(label: Text('المنطقة')), DataColumn(label: Text('الجابي')),
+    if (_activeDebts.isEmpty && _frozenDebts.isEmpty) return const Center(child: Text('لا توجد ديون مفتوحة', style: TextStyle(color: Colors.grey)));
+    return ListView(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8), children: [
+      if (_frozenDebts.isNotEmpty) ...[
+        _sectionHeader('مجمّدون (${_frozenDebts.length})', Colors.orange),
+        Card(margin: const EdgeInsets.only(bottom: 16), color: Colors.orange[50], child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: _buildTable(_frozenDebts))),
+      ],
+      _sectionHeader('نشطون (${_activeDebts.length})', Colors.blue),
+      if (_activeDebts.isEmpty)
+        const Padding(padding: EdgeInsets.only(top: 32), child: Center(child: Text('لا توجد ديون مفتوحة', style: TextStyle(color: Colors.grey))))
+      else
+        Card(child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: _buildTable(_activeDebts))),
+    ]);
+  }
+
+  Widget _buildTable(List<dynamic> list) {
+    return DataTable(columns: const [
+      DataColumn(label: Text('المشترك')), DataColumn(label: Text('المنطقة')), DataColumn(label: Text('الحي')), DataColumn(label: Text('الجابي')),
       DataColumn(label: Text('المبلغ')), DataColumn(label: Text('الشهر الأصلي')), DataColumn(label: Text('مضى عليه')), DataColumn(label: Text('إجمالي متراكم')), DataColumn(label: Text('')),
-    ], rows: _debts.map((d) => DataRow(cells: [
-      DataCell(Text(d['subscriber_name'] ?? '')), DataCell(Text(d['zone'] ?? '')), DataCell(Text(d['collector_name'] ?? '')),
+    ], rows: list.map((d) => DataRow(cells: [
+      DataCell(Text(d['subscriber_name'] ?? '')), DataCell(Text(d['zone'] ?? '')), DataCell(Text(_baseNeighborhood(d))), DataCell(Text(d['collector_name'] ?? '')),
       DataCell(Text('\$${((d['amount'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.red))),
       DataCell(Text('${d['original_month']}/${d['original_year']}')),
       DataCell(Text('${d['months_passed'] ?? 0} شهر')),
@@ -111,40 +183,69 @@ class _DebtsScreenState extends State<DebtsScreen> {
         const SizedBox(width: 4),
         TextButton(onPressed: () => _partialSettle(d['id'], ((d['amount'] as num?) ?? 0).toDouble()), child: const Text('جزئي', style: TextStyle(fontSize: 11)), style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4), minimumSize: Size.zero)),
       ])),
-    ])).toList())));
+    ])).toList());
+  }
+
+  Widget _sectionHeader(String title, Color color) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 10, 4, 6),
+      child: Row(children: [
+        Container(width: 4, height: 16, color: color),
+        const SizedBox(width: 6),
+        Text(title, style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
+      ]),
+    );
   }
 
   Widget _buildMobile() {
-    if (_debts.isEmpty) return const Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+    if (_activeDebts.isEmpty && _frozenDebts.isEmpty) return const Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
       Icon(Icons.check_circle, size: 64, color: Colors.green), SizedBox(height: 16), Text('لا توجد ديون مفتوحة', style: TextStyle(color: Colors.grey))
     ]));
-    return ListView.builder(padding: const EdgeInsets.all(12), itemCount: _debts.length, itemBuilder: (ctx, i) {
-      final d = _debts[i];
-      return Card(child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-            Text(d['subscriber_name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-            Text('\$${((d['amount'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold, fontSize: 15)),
-          ]),
-          const SizedBox(height: 4),
-          Text('${d['collector_name'] ?? ''} | ${d['zone'] ?? ''}', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
-          const SizedBox(height: 4),
+    final items = <Widget>[];
+    if (_frozenDebts.isNotEmpty) {
+      items.add(_sectionHeader('مجمّدون (${_frozenDebts.length})', Colors.orange));
+      for (final d in _frozenDebts) items.add(_buildDebtCard(d, frozen: true));
+    }
+    items.add(_sectionHeader('نشطون (${_activeDebts.length})', Colors.blue));
+    if (_activeDebts.isEmpty) {
+      items.add(const Padding(padding: EdgeInsets.only(top: 24), child: Center(child: Text('لا توجد ديون مفتوحة', style: TextStyle(color: Colors.grey)))));
+    } else {
+      for (final d in _activeDebts) items.add(_buildDebtCard(d));
+    }
+    return ListView(padding: const EdgeInsets.all(12), children: items);
+  }
+
+  Widget _buildDebtCard(dynamic d, {bool frozen = false}) {
+    return Card(margin: const EdgeInsets.only(bottom: 8), color: frozen ? Colors.orange[50] : null, child: Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
           Row(children: [
-            Text('الأصلي: ${d['original_month']}/${d['original_year']}', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
-            const SizedBox(width: 12),
-            Text('مضى: ${d['months_passed'] ?? 0} شهر', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
-            const SizedBox(width: 12),
-            Text('المتراكم: \$${((d['total_accumulated'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+            if (frozen) ...[
+              const Icon(Icons.ac_unit, size: 16, color: Colors.orange),
+              const SizedBox(width: 4),
+            ],
+            Text(d['subscriber_name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
           ]),
-          const SizedBox(height: 8),
-          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            ElevatedButton(onPressed: () => _settle(d['id']), child: const Text('تسوية'), style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 12))),
-            const SizedBox(width: 8),
-            TextButton(onPressed: () => _partialSettle(d['id'], ((d['amount'] as num?) ?? 0).toDouble()), child: const Text('تسوية جزئية', style: TextStyle(fontSize: 12))),
-          ]),
+          Text('\$${((d['amount'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold, fontSize: 15)),
         ]),
-      ));
-    });
+        const SizedBox(height: 4),
+        Text('${d['collector_name'] ?? ''} | ${d['zone'] ?? ''}${_baseNeighborhood(d).isNotEmpty ? ' | ${_baseNeighborhood(d)}' : ''}', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
+        const SizedBox(height: 4),
+        Row(children: [
+          Text('الأصلي: ${d['original_month']}/${d['original_year']}', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+          const SizedBox(width: 12),
+          Text('مضى: ${d['months_passed'] ?? 0} شهر', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+          const SizedBox(width: 12),
+          Text('المتراكم: \$${((d['total_accumulated'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+        ]),
+        const SizedBox(height: 8),
+        Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+          ElevatedButton(onPressed: () => _settle(d['id']), child: const Text('تسوية'), style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 12))),
+          const SizedBox(width: 8),
+          TextButton(onPressed: () => _partialSettle(d['id'], ((d['amount'] as num?) ?? 0).toDouble()), child: const Text('تسوية جزئية', style: TextStyle(fontSize: 12))),
+        ]),
+      ]),
+    ));
   }
 }
