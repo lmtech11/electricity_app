@@ -35,8 +35,12 @@ router.get('/stats', auth, (req, res) => {
     const mq = ('0' + queryMonth).slice(-2);
     const pq = ('0' + prevMonth).slice(-2);
     const monthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?", [zone, mq, String(queryYear)]).total;
-    const lastMonthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?", [zone, pq, String(prevYear)]).total;
-    res.json({ activeSubscribers, collectorCount, monthCollected: monthCollection.collected + monthDebtIncome, monthTotal: monthCollection.total, openDebt, lastMonthCollected: lastMonthCollection.collected + lastMonthDebtIncome, settledDebtIncome: monthDebtIncome });
+    // "Collected this month" counts money taken against this month's invoices only. Debt that
+    // customers paid off is reported separately as settledDebtIncome, because it belongs to an
+    // earlier period: adding it here made a month that collected nothing read as if it had
+    // collected every old debt that happened to be settled. Both current and previous month use
+    // the same rule so the two figures stay comparable.
+    res.json({ activeSubscribers, collectorCount, monthCollected: monthCollection.collected, monthTotal: monthCollection.total, openDebt, lastMonthCollected: lastMonthCollection.collected, settledDebtIncome: monthDebtIncome });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -99,13 +103,14 @@ router.get('/dashboard/stats', auth, (req, res) => {
     const mq = ('0' + queryMonth).slice(-2);
     const pq = ('0' + prevMonth).slice(-2);
     const monthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?", [zone, mq, String(queryYear)]).total;
-    const lastMonthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?", [zone, pq, String(prevYear)]).total;
     res.json({
       activeSubscribers, collectorCount,
       collectorStats, recentInvoices,
-      monthCollected: monthCollection.collected + monthDebtIncome,
+      // Invoice collections only; debt settled is reported as settledDebtIncome, never folded
+      // into the month's collection total.
+      monthCollected: monthCollection.collected,
       monthTotal: monthCollection.total,
-      lastMonthCollected: lastMonthCollection.collected + lastMonthDebtIncome,
+      lastMonthCollected: lastMonthCollection.collected,
       settledDebtIncome: monthDebtIncome,
       openDebt
     });

@@ -39,7 +39,6 @@ router.get('/stats', auth, (req, res) => {
     const mq = ('0' + queryMonth).slice(-2);
     const pq = ('0' + prevMonth).slice(-2);
     const monthDebtIncome = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE strftime('%m', settled_at) = ? AND strftime('%Y', settled_at) = ?", [mq, String(queryYear)]).total;
-    const lastMonthDebtIncome = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE strftime('%m', settled_at) = ? AND strftime('%Y', settled_at) = ?", [pq, String(prevYear)]).total;
 
     const zoneStats = db.all(
       `SELECT s.zone, COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total
@@ -70,9 +69,11 @@ router.get('/stats', auth, (req, res) => {
 
     res.json({
       activeSubscribers, collectorCount,
-      monthCollected: monthCollection.collected + monthDebtIncome,
+      // Invoice collections only; debt settled is reported as settledDebtIncome, never folded
+      // into the month's collection total.
+      monthCollected: monthCollection.collected,
       monthTotal: monthCollection.total,
-      lastMonthCollected: lastMonthCollection.collected + lastMonthDebtIncome,
+      lastMonthCollected: lastMonthCollection.collected,
       settledDebtIncome: monthDebtIncome,
       openDebt, zoneStats, collectorStats, recentInvoices
     });
