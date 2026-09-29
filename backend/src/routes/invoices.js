@@ -20,6 +20,12 @@ router.get('/', auth, (req, res) => {
     if (req.user.role === 'collector') {
       where += ' AND i.issued = 1';
       summaryWhere += ' AND i.issued = 1';
+      // Special invoices ("فواتير خاصة") are raised privately by the admin for an individual
+      // account. They are deliberately kept out of the collectors' list and out of the totals
+      // they see, so a collector is never shown or asked to collect someone else's private
+      // invoice. Admins keep full visibility through the فواتير خاصة tab and this list.
+      where += ' AND COALESCE(i.is_special, 0) = 0';
+      summaryWhere += ' AND COALESCE(i.is_special, 0) = 0';
     } else if (issued === '0' || issued === '1') {
       add(' AND i.issued = ?', issued);
     }
@@ -120,6 +126,11 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
     if (req.user.role === 'collector' && (!invoice.issued || invoice.issued !== 1)) {
       return res.json({ exists: false });
     }
+    // A special invoice is private to the admin; a collector must not be offered it for
+    // collection, so it reads as if this subscriber simply has no invoice for the period.
+    if (req.user.role === 'collector' && Number(invoice.is_special) === 1) {
+      return res.json({ exists: false });
+    }
     const ampereLabel = (() => {
       const v = invoice.ampere;
       if (typeof v === 'number') return Math.round(v) + 'A';
@@ -153,6 +164,11 @@ router.get('/:id', auth, (req, res) => {
       JOIN readings r ON i.reading_id = r.id
       LEFT JOIN users u ON r.collector_id = u.id WHERE i.id = ?`, [req.params.id]);
     if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    // Special invoices stay private to the admin. A collector guessing an id must not be able to
+    // open one, so it is reported as not found rather than as forbidden.
+    if (req.user.role === 'collector' && Number(invoice.is_special) === 1) {
+      return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    }
 
     function ampToStr(v) {
       if (typeof v === 'number') return Math.round(v) + 'A';
@@ -355,8 +371,12 @@ router.post('/issue-batch', auth, (req, res) => {
 router.post('/:id/mark-printed', auth, (req, res) => {
   try {
     const db = getDb();
-    const invoice = db.get('SELECT id FROM invoices WHERE id = ?', [req.params.id]);
+    const invoice = db.get('SELECT id, is_special FROM invoices WHERE id = ?', [req.params.id]);
     if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    // Printing a special invoice is the admin's business, not the collector's.
+    if (req.user.role === 'collector' && Number(invoice.is_special) === 1) {
+      return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    }
     const now = new Date().toISOString();
     db.run('UPDATE invoices SET printed = 1, printed_at = ? WHERE id = ?', [now, req.params.id]);
     res.json({ success: true, printed_at: now });

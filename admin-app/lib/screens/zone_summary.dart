@@ -154,7 +154,6 @@ class _ZoneSummaryState extends State<ZoneSummary> {
           if (cm != null) ...[
             _plainRow('💵 تحصيل الفواتير:', '\$${_toDouble(cm['invoice_income']).toStringAsFixed(2)}', color: Colors.green),
             _plainRow('📅 اشتراكات سنوية:', '\$${_toDouble(cm['annual_sub_income']).toStringAsFixed(2)}', color: Colors.green),
-            _plainRow('💸 تسوية ديون:', '\$${_toDouble(cm['debt_settlement_income']).toStringAsFixed(2)}', color: Colors.green),
             _plainRow('📝 دخل يدوي:', '\$${_toDouble(cm['manual_income']).toStringAsFixed(2)}', color: Colors.green),
             _plainRow('⛽ مازوت:', '\$${_toDouble(cm['fuel_expense']).toStringAsFixed(2)}', color: Colors.red),
             _plainRow('🛢️ زيت:', '\$${_toDouble(cm['oil_expense']).toStringAsFixed(2)}', color: Colors.red),
