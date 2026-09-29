@@ -21,7 +21,7 @@ router.get('/stats', auth, (req, res) => {
     const activeSubscribers = db.get("SELECT COUNT(*) as count FROM subscribers WHERE zone = ? AND is_active = 1", [zone]).count;
     const collectorCount = db.get("SELECT COUNT(*) as count FROM users WHERE role = 'collector' AND zone = ?", [zone]).count;
     const monthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ?',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [zone, queryMonth, queryYear]
     );
     const openDebt = db.get("SELECT COALESCE(SUM(d.amount), 0) as total FROM debts d JOIN subscribers s ON d.subscriber_id = s.id WHERE s.zone = ? AND d.settled = 0", [zone]).total;
@@ -29,7 +29,7 @@ router.get('/stats', auth, (req, res) => {
     let prevYear = queryYear;
     if (prevMonth < 1) { prevMonth = 12; prevYear = queryYear - 1; }
     const lastMonthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ?',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [zone, prevMonth, prevYear]
     );
     const mq = ('0' + queryMonth).slice(-2);
@@ -76,7 +76,7 @@ router.get('/dashboard/stats', auth, (req, res) => {
         COALESCE(SUM(i.total), 0) as invoices_total, COALESCE(SUM(i.paid), 0) as collected
       FROM users u LEFT JOIN subscribers s ON s.zone = u.zone AND s.is_active = 1
       LEFT JOIN readings r ON r.collector_id = u.id AND r.month = ? AND r.year = ?
-      LEFT JOIN invoices i ON i.reading_id = r.id
+      LEFT JOIN invoices i ON i.reading_id = r.id AND i.superseded_by IS NULL
       WHERE u.role = 'collector' AND u.zone = ? GROUP BY u.id`,
       [queryMonth, queryYear, zone]
     );
@@ -85,18 +85,18 @@ router.get('/dashboard/stats', auth, (req, res) => {
       FROM invoices i JOIN subscribers s ON i.subscriber_id = s.id
       JOIN readings r ON i.reading_id = r.id
       LEFT JOIN users u ON r.collector_id = u.id
-      WHERE s.zone = ? ORDER BY i.id DESC LIMIT 10`,
+      WHERE s.zone = ? AND i.superseded_by IS NULL ORDER BY i.id DESC LIMIT 10`,
       [zone]
     );
     let prevMonth = queryMonth - 1;
     let prevYear = queryYear;
     if (prevMonth < 1) { prevMonth = 12; prevYear = queryYear - 1; }
     const monthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ?',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [zone, queryMonth, queryYear]
     );
     const lastMonthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ?',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [zone, prevMonth, prevYear]
     );
     const openDebt = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debts d JOIN subscribers s ON d.subscriber_id = s.id WHERE s.zone = ? AND d.settled = 0", [zone]).total;

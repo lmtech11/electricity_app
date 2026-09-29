@@ -53,7 +53,7 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
 
     // The office spans every zone, so it gets the whole subscriber base rather than one zone.
     const invoicesTotal = db.get(
-      'SELECT COALESCE(SUM(i.total), 0) as total, COALESCE(SUM(i.paid), 0) as paid FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.collector_id = ? AND r.month = ? AND r.year = ?',
+      'SELECT COALESCE(SUM(i.total), 0) as total, COALESCE(SUM(i.paid), 0) as paid FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.collector_id = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [id, queryMonth, queryYear]
     );
 
@@ -78,7 +78,7 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
     const monthInvoices = db.get(
       `SELECT COALESCE(SUM(i.total), 0) as total
        FROM invoices i JOIN readings r ON i.reading_id = r.id
-       WHERE r.collector_id = ? AND r.month = ? AND r.year = ?`,
+       WHERE r.collector_id = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL`,
       [id, queryMonth, queryYear]
     );
 

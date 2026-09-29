@@ -26,11 +26,13 @@ router.get('/:zone/:year', auth, (req, res) => {
     for (let m = 1; m <= 12; m++) {
       const mStr = m.toString().padStart(2, '0');
 
+      // A retired invoice (replaced by a private special invoice) is left out, so the period is
+      // only ever counted through the invoice that actually stands for it.
       const invoiceIncome = db.get(
         `SELECT COALESCE(SUM(i.paid), 0) as total FROM invoices i
          JOIN readings r ON i.reading_id = r.id
          JOIN subscribers s ON r.subscriber_id = s.id
-         WHERE s.zone_id = ? AND r.month = ? AND r.year = ?`,
+         WHERE s.zone_id = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL`,
         [zoneId, m, year]
       );
 

@@ -7,15 +7,46 @@ const { findPricing } = require('../lib/pricing');
 
 const router = express.Router();
 
+// A normal invoice replaced by a special one is retired, not deleted. Its row stays as the record
+// of what the collector would otherwise have charged, but it must not reach anybody: not the
+// collector chasing the client, and not the reports, which would otherwise count the same period
+// twice. Money the collector really did take is untouched, because a collector's balance is built
+// from receipt_payments, not from this row.
+function supersedeNormalInvoices(db, readingId, subscriberId, month, year, specialInvoiceId) {
+  const normals = db.all(
+    'SELECT id FROM invoices WHERE reading_id = ? AND subscriber_id = ? AND COALESCE(is_special, 0) = 0 AND superseded_by IS NULL',
+    [readingId, subscriberId]
+  );
+  if (!normals.length) return [];
+  for (const n of normals) {
+    db.run('UPDATE invoices SET superseded_by = ? WHERE id = ?', [specialInvoiceId, n.id]);
+  }
+  // The period is now billed privately, so the open debt a collector would have chased goes with
+  // it. The special invoice carries the client's outstanding amount instead, and that is the
+  // admin's business, not a collector's.
+  db.run(
+    'UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
+    [subscriberId, month, year]
+  );
+  return normals.map(n => n.id);
+}
+
 router.get('/', auth, (req, res) => {
   try {
     const db = getDb();
-    const { month, year, collector_id, status, subscriber_id, zone, neighborhood, issued } = req.query;
+    const { month, year, collector_id, status, subscriber_id, zone, neighborhood, issued, superseded } = req.query;
     let where = ' WHERE 1=1';
     let summaryWhere = ' WHERE 1=1';
     const params = [];
     const summaryParams = [];
     const add = (clause, val) => { where += clause; params.push(val); summaryWhere += clause; summaryParams.push(val); };
+    // A normal invoice replaced by a special one is retired. It is left out of the list and of the
+    // money totals so the collector is never still chasing a client the admin has billed privately.
+    // The admin can still look at the retired rows with ?superseded=1.
+    if (req.user.role === 'collector' || superseded !== '1') {
+      where += ' AND i.superseded_by IS NULL';
+      summaryWhere += ' AND i.superseded_by IS NULL';
+    }
     // Collectors only see invoices released by the admin (issued=1). Admins can filter with ?issued=
     if (req.user.role === 'collector') {
       where += ' AND i.issued = 1';
@@ -111,6 +142,8 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
     const db = getDb();
     const { month, year } = req.query;
     if (!month || !year) return res.status(400).json({ error: 'الشهر والسنة مطلوبان' });
+    // A retired invoice is not this subscriber's statement any more: the admin replaced it with a
+    // private special invoice, so it must not be handed to a collector for collection.
     const invoice = db.get(`
       SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.address,
              s.installation_value, s.installation_paid,
@@ -119,8 +152,9 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
       JOIN subscribers s ON i.subscriber_id = s.id
       JOIN readings r ON i.reading_id = r.id
       WHERE i.subscriber_id = ? AND r.month = ? AND r.year = ?
+        AND (i.superseded_by IS NULL OR ? = 1)
       ORDER BY i.id DESC LIMIT 1
-    `, [req.params.subscriberId, month, year]);
+    `, [req.params.subscriberId, month, year, req.user.role === 'admin' && req.query.superseded === '1' ? 1 : 0]);
     if (!invoice) return res.json({ exists: false });
     // Collectors may only collect invoices the admin has issued
     if (req.user.role === 'collector' && (!invoice.issued || invoice.issued !== 1)) {
@@ -167,6 +201,10 @@ router.get('/:id', auth, (req, res) => {
     // Special invoices stay private to the admin. A collector guessing an id must not be able to
     // open one, so it is reported as not found rather than as forbidden.
     if (req.user.role === 'collector' && Number(invoice.is_special) === 1) {
+      return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    }
+    // Likewise a retired invoice is not a collector's to open: the admin replaced it.
+    if (req.user.role === 'collector' && invoice.superseded_by != null) {
       return res.status(404).json({ error: 'الفاتورة غير موجودة' });
     }
 
@@ -348,11 +386,13 @@ router.post('/issue-batch', auth, (req, res) => {
     const { zone, month, year } = req.body;
     if (!zone || !month || !year) return res.status(400).json({ error: 'المنطقة والشهر والسنة مطلوبون' });
 
+    // A retired invoice is never issued, so "إصدار الفواتير" cannot hand a client back to a
+    // collector after the admin has already billed them privately.
     const draft = db.get(`
       SELECT COUNT(*) as n FROM invoices i
       JOIN readings r ON i.reading_id = r.id
       JOIN subscribers s ON i.subscriber_id = s.id
-      WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.issued = 0
+      WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.issued = 0 AND i.superseded_by IS NULL
     `, [zone, month, year]);
 
     db.run(`
@@ -360,7 +400,7 @@ router.post('/issue-batch', auth, (req, res) => {
         SELECT i.id FROM invoices i
         JOIN readings r ON i.reading_id = r.id
         JOIN subscribers s ON i.subscriber_id = s.id
-        WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.issued = 0
+        WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.issued = 0 AND i.superseded_by IS NULL
       )
     `, [zone, month, year]);
 
@@ -554,6 +594,10 @@ router.post('/special', auth, adminOnly, (req, res) => {
       });
     }
 
+    // The special invoice is now the client's statement for this period, so the normal one the
+    // collector's reading produced is retired instead of being left for the collector to chase.
+    const superseded = supersedeNormalInvoices(db, readingId, subscriber_id, m, y, invoiceId);
+
     res.json({
       success: true,
       invoice_id: invoiceId,
@@ -564,6 +608,7 @@ router.post('/special', auth, adminOnly, (req, res) => {
       amount,
       paid: isPaid,
       collector_id: officeId,
+      superseded_invoices: superseded,
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

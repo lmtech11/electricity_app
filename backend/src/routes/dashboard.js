@@ -22,7 +22,7 @@ router.get('/stats', auth, (req, res) => {
     const collectorCount = db.get("SELECT COUNT(*) as count FROM users WHERE role = 'collector'").count;
 
     const monthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.month = ? AND r.year = ?',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [queryMonth, queryYear]
     );
 
@@ -30,7 +30,7 @@ router.get('/stats', auth, (req, res) => {
     let prevYear = queryYear;
     if (prevMonth < 1) { prevMonth = 12; prevYear = queryYear - 1; }
     const lastMonthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.month = ? AND r.year = ?',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [prevMonth, prevYear]
     );
 
@@ -45,7 +45,7 @@ router.get('/stats', auth, (req, res) => {
       FROM invoices i
       JOIN readings r ON i.reading_id = r.id
       JOIN subscribers s ON i.subscriber_id = s.id
-      WHERE r.month = ? AND r.year = ?
+      WHERE r.month = ? AND r.year = ? AND i.superseded_by IS NULL
       GROUP BY s.zone`,
       [queryMonth, queryYear]
     );
@@ -55,7 +55,7 @@ router.get('/stats', auth, (req, res) => {
         COALESCE(SUM(i.total), 0) as invoices_total, COALESCE(SUM(i.paid), 0) as collected
       FROM users u LEFT JOIN subscribers s ON s.zone = u.zone AND s.is_active = 1
       LEFT JOIN readings r ON r.collector_id = u.id AND r.month = ? AND r.year = ?
-      LEFT JOIN invoices i ON i.reading_id = r.id
+      LEFT JOIN invoices i ON i.reading_id = r.id AND i.superseded_by IS NULL
       WHERE u.role = 'collector' GROUP BY u.id`,
       [queryMonth, queryYear]
     );
@@ -64,7 +64,8 @@ router.get('/stats', auth, (req, res) => {
       `SELECT i.*, s.name as subscriber_name, s.zone as subscriber_zone, u.name as collector_name
       FROM invoices i JOIN subscribers s ON i.subscriber_id = s.id
       JOIN readings r ON i.reading_id = r.id
-      LEFT JOIN users u ON r.collector_id = u.id ORDER BY i.id DESC LIMIT 10`
+      LEFT JOIN users u ON r.collector_id = u.id
+      WHERE i.superseded_by IS NULL ORDER BY i.id DESC LIMIT 10`
     );
 
     res.json({
@@ -77,7 +78,7 @@ router.get('/stats', auth, (req, res) => {
       settledDebtIncome: monthDebtIncome,
       openDebt, zoneStats, collectorStats, recentInvoices
     });
-  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+  } catch (err) { res.status(500).json({ error: 'Ø®Ø·Ø£ Ø¯Ø§Ø®Ù„ÙŠ' }); }
 });
 
 module.exports = router;

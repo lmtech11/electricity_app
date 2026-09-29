@@ -171,6 +171,10 @@ async function initDatabase() {
   try { dbModule.run('ALTER TABLE invoices ADD COLUMN is_special INTEGER DEFAULT 0'); } catch(e) {}
   try { dbModule.run('ALTER TABLE invoices ADD COLUMN special_subscription REAL'); } catch(e) {}
   try { dbModule.run('ALTER TABLE invoices ADD COLUMN special_kwh_rate REAL'); } catch(e) {}
+  // A special invoice replaces the normal statement for the same subscriber and period, so the
+  // normal invoice is retired rather than deleted: the row keeps the record of what the collector
+  // would have charged, and every report skips it so nobody chases it a second time.
+  try { dbModule.run('ALTER TABLE invoices ADD COLUMN superseded_by INTEGER REFERENCES invoices(id)'); } catch(e) {}
   try { dbModule.exec(`
     CREATE TABLE IF NOT EXISTS zones (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
