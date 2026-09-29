@@ -24,8 +24,6 @@ class _ReadingScreenState extends State<ReadingScreen> {
   bool _ocrLoading = false;
   bool _saved = false;
   late final BillingPeriod _period = BillingPeriod.forReading();
-  /// Chosen reading day, always inside 25-30 of the period month.
-  int _readingDay = DateTime.now().day.clamp(25, 30);
 
   @override
   void initState() {
@@ -136,41 +134,6 @@ class _ReadingScreenState extends State<ReadingScreen> {
     );
   }
 
-  /// القراءة تُسجَّل بين 25 و30 من شهر الفترة، مع تقييد بطول الشهر الحقيقي.
-  List<int> get _allowedDays => _period.readingDays;
-
-  Widget _buildReadingDayPicker() {
-    final days = _allowedDays;
-    final selected = _period.clampReadingDay(_readingDay);
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const Text('يوم أخذ القراءة', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
-      const SizedBox(height: 6),
-      Row(children: [
-        for (final d in days) ...[
-          Expanded(child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: InkWell(
-              onTap: () => setState(() => _readingDay = d),
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: d == selected ? const Color(0xFF0D47A1) : Colors.grey[200],
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: d == selected ? const Color(0xFF0D47A1) : Colors.grey[400]!),
-                ),
-                child: Text('$d', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: d == selected ? Colors.white : Colors.black87)),
-              ),
-            ),
-          )),
-        ],
-      ]),
-      const SizedBox(height: 4),
-      Text('التاريخ المحفوظ: $selected/${_period.month}/${_period.year}', style: const TextStyle(fontSize: 12, color: Colors.black54)),
-    ]);
-  }
-
   Future<void> _save() async {
     if (_photo == null) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يجب تصوير العداد قبل حفظ القراءة'), backgroundColor: Colors.red));
@@ -183,7 +146,10 @@ class _ReadingScreenState extends State<ReadingScreen> {
     }
     setState(() => _saving = true);
     try {
-      final day = _period.clampReadingDay(_readingDay);
+      // Meters are only read between the 25th and the 30th. Today is used when it already falls
+      // in that window, otherwise it is pulled to the nearest allowed day of the period, so the
+      // stored date is always a real reading day and the server accepts it.
+      final day = _period.clampReadingDay(DateTime.now().day);
       final dd = day.toString().padLeft(2, '0');
       final mm = _period.month.toString().padLeft(2, '0');
       // Queued on-device first, then sent. A collector with no signal still keeps the reading.
@@ -282,8 +248,6 @@ class _ReadingScreenState extends State<ReadingScreen> {
                   keyboardType: const TextInputType.numberWithOptions(decimal: true),
                   textDirection: TextDirection.rtl,
                 ),
-                const SizedBox(height: 16),
-                _buildReadingDayPicker(),
                 const SizedBox(height: 16),
                 Row(
                   children: [

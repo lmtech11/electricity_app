@@ -141,12 +141,24 @@ function isBadDateInput(raw, normalized) {
   return normalized === null;
 }
 
+/**
+ * True when [day] is a day a meter may actually be read on: day 25-30 of the month, clamped to
+ * the real month length. This is the business rule enforced when a collector submits a reading.
+ */
+function isReadingDayAllowed(year, month, day) {
+  const y = Number(year);
+  const m = Number(month);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || m < 1 || m > 12) return false;
+  return readingWindowDays(y, m).includes(Number(day));
+}
+
 module.exports = {
   READING_WINDOW_START,
   READING_WINDOW_END,
   normalizeDate,
   normalizeReadingDate,
   isBadDateInput,
+  isReadingDayAllowed,
   readDayNumber,
   readingWindowDays,
   clampToReadingWindow,

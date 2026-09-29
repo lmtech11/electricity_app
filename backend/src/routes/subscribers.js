@@ -2,6 +2,7 @@ const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
 const { billingPeriod } = require('../utils/period');
+const { findPricing } = require('../lib/pricing');
 const multer = require('multer');
 const XLSX = require('xlsx');
 const fs = require('fs');
@@ -410,7 +411,7 @@ router.get('/:id', auth, (req, res) => {
 
     const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
     const ampereStr = ampToStr(sub.ampere);
-    const pricing = db.get('SELECT monthly_rate FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereStr]);
+    const pricing = findPricing(db, pricingZone, ampereStr, 'monthly_rate');
     const monthlyRateFromPricing = pricing ? pricing.monthly_rate : 0;
 
     const zoneName = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;

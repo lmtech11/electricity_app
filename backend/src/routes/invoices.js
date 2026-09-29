@@ -3,6 +3,7 @@ const { getDb } = require('../database');
 const { auth, adminOnly } = require('../middleware/auth');
 const { getOfficeId, recordCollection, toNum } = require('../lib/collections');
 const { normalizeReadingDate } = require('../utils/date');
+const { findPricing } = require('../lib/pricing');
 
 const router = express.Router();
 
@@ -126,7 +127,7 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
       return '0A';
     })();
     const pricingZone = invoice.zone === 'barouk' ? 'الباروك' : invoice.zone === 'baissour' ? 'بيصور' : invoice.zone;
-    const pricing = db.get('SELECT * FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereLabel]);
+    const pricing = findPricing(db, pricingZone, ampereLabel);
     if (pricing) {
       invoice.kwh_rate = pricing.kwh_rate;
       invoice.monthly_rate = pricing.monthly_rate;
@@ -160,7 +161,7 @@ router.get('/:id', auth, (req, res) => {
     }
     const ampereLabel = ampToStr(invoice.ampere);
     const pricingZone = invoice.zone === 'barouk' ? 'الباروك' : invoice.zone === 'baissour' ? 'بيصور' : invoice.zone;
-    const pricing = db.get('SELECT * FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereLabel]);
+    const pricing = findPricing(db, pricingZone, ampereLabel);
     if (pricing) {
       invoice.kwh_rate = pricing.kwh_rate;
       invoice.monthly_rate = pricing.monthly_rate;
@@ -223,7 +224,7 @@ router.post('/', auth, (req, res) => {
     }
     const ampereLabel = ampToStr(sub.ampere);
     const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
-    const pricing = db.get('SELECT * FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereLabel]);
+    const pricing = findPricing(db, pricingZone, ampereLabel);
     if (pricing) {
       invoice.kwh_rate = pricing.kwh_rate;
       invoice.monthly_rate = pricing.monthly_rate;
@@ -274,7 +275,7 @@ router.post('/generate-batch', auth, (req, res) => {
         return '0A';
       })();
       const pricingZone = reading.sub_zone === 'barouk' ? 'الباروك' : reading.sub_zone === 'baissour' ? 'بيصور' : reading.sub_zone;
-      const pricing = db.get('SELECT * FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereLabel]);
+      const pricing = findPricing(db, pricingZone, ampereLabel);
 
       let amountDue = 0;
       if (pricing) {

@@ -16,6 +16,11 @@ const jwt = require('jsonwebtoken');
 const { initDatabase, getDb } = require('../src/database');
 const { JWT_SECRET } = require('../src/middleware/auth');
 const subscribersRouter = require('../src/routes/subscribers');
+const { findPricing } = require('../src/lib/pricing');
+// canonicalizePricingAmperes is private to database.js, so it is reached through the module's
+// boot path the same way the server reaches it.
+const databaseModule = require('../src/database');
+const canonicalizePricingAmperes = databaseModule.canonicalizePricingAmperes;
 
 const cases = [];
 const testCase = (name, fn) => cases.push([name, fn]);
@@ -202,6 +207,61 @@ testCase('the boot repair collapses a doubled meter code back to one', async () 
   assert.strictEqual(ok.meter_number, 'ح/57', 'already-correct codes untouched');
   const odd = db.get("SELECT meter_number FROM subscribers WHERE name = 'Odd'");
   assert.strictEqual(odd.meter_number, 'ح/58/59', 'ambiguous codes are left alone, not guessed');
+});
+
+testCase('a pricing tier saved with the ASCII "x" spelling still prices a three-phase subscriber', async () => {
+  seed();
+  const db = getDb();
+  // The admin used to save three-phase tiers as "3x20A" while subscribers are stored as "3×20A".
+  // The pricing lookup is an exact string match, so this pair used to bill at nothing.
+  db.run('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, ?)', [ZONE, '3x20A', 4000, 250]);
+
+  const res = await addSub({ name: 'ThreePhase', ampere: '3x20A', neighborhood: 'ث', meter_number: 'ث/1' });
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  const row = db.get('SELECT ampere FROM subscribers WHERE id = ?', [res.body.id]);
+  assert.strictEqual(row.ampere, '3×20A', 'subscriber side is canonical');
+
+  const tier = findPricing(db, ZONE, row.ampere, 'monthly_rate');
+  assert.ok(tier, 'a three-phase subscriber must find its tier');
+  assert.strictEqual(tier.monthly_rate, 4000);
+});
+
+testCase('a canonical pricing tier is found and a wrong-zone tier is not', async () => {
+  seed();
+  const db = getDb();
+  db.run('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, ?)', [ZONE, '3×32A', 7000, 300]);
+  db.run('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, ?)', ['other-zone', '3×32A', 9999, 999]);
+  const tier = findPricing(db, ZONE, '3×32A', 'monthly_rate');
+  assert.ok(tier);
+  assert.strictEqual(tier.monthly_rate, 7000, 'must not leak another zone rate');
+  assert.ok(!findPricing(db, ZONE, '3×99A'), 'an unknown rating has no tier');
+});
+
+testCase('the boot migration folds a legacy pricing spelling into the canonical one', async () => {
+  seed();
+  const db = getDb();
+  db.run('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, ?)', [ZONE, '3x40A', 5000, 275]);
+  db.run('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, ?)', [ZONE, '40A', 0, 0]);
+  canonicalizePricingAmperes();
+  const three = db.get("SELECT * FROM pricing WHERE zone = ? AND ampere = '3×40A'", [ZONE]);
+  assert.ok(three, 'the legacy tier is renamed to the canonical spelling');
+  assert.strictEqual(three.monthly_rate, 5000, 'the real rate is carried over');
+  assert.ok(!db.get("SELECT * FROM pricing WHERE zone = ? AND ampere = '3x40A'", [ZONE]), 'no duplicate left behind');
+  // A single-phase tier that is already canonical must not be touched.
+  const single = db.get("SELECT * FROM pricing WHERE zone = ? AND ampere = '40A'", [ZONE]);
+  assert.ok(single, 'the already-canonical single-phase tier survives');
+});
+
+testCase('the boot migration keeps the priced row when both spellings exist', async () => {
+  seed();
+  const db = getDb();
+  db.run('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, ?)', [ZONE, '3x50A', 0, 0]);
+  db.run('INSERT INTO pricing (zone, ampere, monthly_rate, kwh_rate) VALUES (?, ?, ?, ?)', [ZONE, '3×50A', 9000, 320]);
+  canonicalizePricingAmperes();
+  const rows = db.all("SELECT * FROM pricing WHERE zone = ? AND ampere IN ('3×50A','3x50A')", [ZONE]);
+  assert.strictEqual(rows.length, 1, 'exactly one row survives the merge');
+  assert.strictEqual(rows[0].ampere, '3×50A');
+  assert.strictEqual(rows[0].monthly_rate, 9000, 'the priced row is the one kept');
 });
 
 async function main() {

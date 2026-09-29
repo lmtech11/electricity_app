@@ -1,7 +1,8 @@
 const express = require('express');
 const { getDb } = require('../database');
 const { auth, adminOnly } = require('../middleware/auth');
-const { normalizeReadingDate } = require('../utils/date');
+const { normalizeReadingDate, readDayNumber, isReadingDayAllowed, readingWindowDays, READING_WINDOW_START, READING_WINDOW_END } = require('../utils/date');
+const { findPricing } = require('../lib/pricing');
 const multer = require('multer');
 const path = require('path');
 
@@ -30,9 +31,18 @@ router.post('/', auth, upload.single('photo'), (req, res) => {
     if (Number(new_reading) < Number(old_reading)) {
       return res.status(400).json({ error: 'القراءة الجديدة لا يمكن أن تكون أقل من القديمة' });
     }
-    // Meter readings belong to the 25-30 window of their own month, so the stored date is
-    // always YYYY-MM-DD inside that window. Loose input is coerced, not rejected, so collector
-    // phones on an older build keep syncing.
+    // Business rule: a meter may only be read between day 25 and day 30 of the month.
+    // An explicitly submitted day outside that window is refused so the collector is told why,
+    // instead of having the reading silently re-dated. An absent date still falls back to the
+    // window below, which keeps older collector builds syncing.
+    const claimedDay = readDayNumber(date);
+    if (claimedDay !== null && !isReadingDayAllowed(year, month, claimedDay)) {
+      return res.status(400).json({
+        error: `لا يمكن أخذ القراءة إلا بين ${READING_WINDOW_START} و${READING_WINDOW_END} من الشهر`,
+        allowed_days: readingWindowDays(Number(year), Number(month)),
+      });
+    }
+    // The stored date is always YYYY-MM-DD inside the reading month window.
     const readingDate = normalizeReadingDate(date, month, year);
     const sub = db.get('SELECT * FROM subscribers WHERE id = ?', [subscriber_id]);
     if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
@@ -233,7 +243,7 @@ function computeAmount(db, sub, consumption) {
   }
   const ampereLabel = ampToStr(sub.ampere);
   const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
-  const pricing = db.get('SELECT * FROM pricing WHERE zone = ? AND ampere = ?', [pricingZone, ampereLabel]);
+  const pricing = findPricing(db, pricingZone, ampereLabel);
   if (pricing) {
     if (pricing.kwh_rate > 0 && pricing.monthly_rate > 0) return pricing.monthly_rate + (consumption * pricing.kwh_rate);
     if (pricing.kwh_rate > 0) return consumption * pricing.kwh_rate;

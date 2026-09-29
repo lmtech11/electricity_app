@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/index.js",
     "seed": "node src/seed.js",
-    "dev": "node --watch src/index.js"
+    "dev": "node --watch src/index.js",
+    "test": "node test/run_all.js"
   },
   "dependencies": {
     "better-sqlite3": "^12.10.0",

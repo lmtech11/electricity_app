@@ -1,6 +1,7 @@
 const initSqlJs = require('sql.js');
 const fs = require('fs');
 const path = require('path');
+const { canonicalAmpere, CANONICAL_SINGLE_PHASE, CANONICAL_THREE_PHASE } = require('./utils/ampere');
 
 // The path is overridable so tests can run against a throwaway database instead of live data.
 const DB_PATH = process.env.ELECTRICITY_DB || path.join(__dirname, '..', 'electricity.db');
@@ -528,26 +529,44 @@ function canonicalizeAmperes() {
   try {
     rows = dbModule.all("SELECT id, ampere FROM subscribers WHERE ampere IS NOT NULL AND TRIM(ampere) <> ''");
   } catch (e) { return; }
-  const canonical = new Set([
-    '6A','10A','16A','20A','25A','32A','35A','40A','50A',
-    '3×10A','3×16A','3×20A','3×32A','3×40A','3×50A','3×60A','3×80A','3×100A',
-  ]);
   for (const row of rows) {
     const current = String(row.ampere).trim();
-    if (canonical.has(current)) continue;
-    let t = current.toUpperCase().replace(/[أإآ]/g, 'ا');
-    t = t.replace(/3[\s\-_/.]*(?:PHASE|PH|P|طور|ف)[\s\-_/.]*/i, '3X');
-    t = t.replace(/[^\d.X×*A]/g, '');
-    let fixed = null;
-    const m3 = /^3[X×*](\d+(?:\.\d+)?)A?$/.exec(t);
-    if (m3) fixed = '3×' + Math.round(parseFloat(m3[1])) + 'A';
-    if (!fixed) {
-      const m1 = /^(\d+(?:\.\d+)?)A?$/.exec(t);
-      if (m1) fixed = Math.round(parseFloat(m1[1])) + 'A';
-    }
-    if (fixed && fixed !== current) {
+    if (current === canonicalAmpere(current)) continue;
+    const fixed = canonicalAmpere(current);
+    if (fixed) {
       try { dbModule.run('UPDATE subscribers SET ampere = ? WHERE id = ?', [fixed, row.id]); } catch (e) {}
     }
+  }
+  canonicalizePricingAmperes();
+}
+
+/**
+ * The pricing tier keys must use the same canonical spelling as subscribers. A tier saved as
+ * "3x20A" never matched a subscriber stored as "3×20A" and billed three-phase customers at the
+ * wrong rate, so both spellings are folded into the canonical one, keeping the non-zero rate.
+ */
+function canonicalizePricingAmperes() {
+  let rows;
+  try {
+    rows = dbModule.all('SELECT id, zone, ampere, monthly_rate, kwh_rate FROM pricing WHERE ampere IS NOT NULL');
+  } catch (e) { return; }
+  for (const row of rows) {
+    const current = String(row.ampere).trim();
+    const fixed = canonicalAmpere(current);
+    if (!fixed || fixed === current) continue;
+    const twin = dbModule.get('SELECT id, monthly_rate, kwh_rate FROM pricing WHERE zone = ? AND ampere = ?', [row.zone, fixed]);
+    try {
+      if (twin) {
+        // Both spellings exist: keep the one that has a real rate and retire the other.
+        const keepRate = Number(twin.monthly_rate) !== 0 ? twin : row;
+        dbModule.run('UPDATE pricing SET monthly_rate = ?, kwh_rate = ? WHERE id = ?', [
+          keepRate.monthly_rate, keepRate.kwh_rate, keepRate.id,
+        ]);
+        dbModule.run('DELETE FROM pricing WHERE id = ?', [keepRate.id === row.id ? twin.id : row.id]);
+      } else {
+        dbModule.run('UPDATE pricing SET ampere = ? WHERE id = ?', [fixed, row.id]);
+      }
+    } catch (e) {}
   }
 }
 
@@ -643,4 +662,4 @@ function normalizeStoredDates() {
   } catch (e) { /* table may not exist yet on a brand new database */ }
 }
 
-module.exports = { getDb, initDatabase };
+module.exports = { getDb, initDatabase, canonicalizePricingAmperes };

@@ -264,6 +264,71 @@ testCase('unknown reading returns 404', async () => {
   assert.strictEqual(res.status, 404);
 });
 
+// The reading window: a meter may only be read between day 25 and day 30 of the month.
+const postReading = (body, token = collectorToken) => request('POST', '/readings', body, token);
+
+testCase('a reading dated inside the 25-30 window is accepted', async () => {
+  seed();
+  const res = await postReading({
+    subscriber_id: 1, old_reading: 300, new_reading: 350, month: 4, year: 2026, date: '2026-04-28',
+  });
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  const row = getDb().get('SELECT date FROM readings WHERE subscriber_id = 1 AND month = 4 AND year = 2026');
+  assert.strictEqual(row.date, '2026-04-28', 'the submitted reading day is kept as-is');
+});
+
+testCase('a reading dated before the 25th is refused with the allowed days', async () => {
+  seed();
+  const res = await postReading({
+    subscriber_id: 1, old_reading: 300, new_reading: 350, month: 4, year: 2026, date: '2026-04-20',
+  });
+  assert.strictEqual(res.status, 400, JSON.stringify(res.body));
+  assert.deepStrictEqual(res.body.allowed_days, [25, 26, 27, 28, 29, 30]);
+  assert.ok(!getDb().get('SELECT * FROM readings WHERE month = 4 AND year = 2026'), 'nothing is stored');
+});
+
+testCase('a reading dated on the 1st of the next month is refused', async () => {
+  seed();
+  const res = await postReading({
+    subscriber_id: 1, old_reading: 300, new_reading: 350, month: 4, year: 2026, date: '2026-05-01',
+  });
+  assert.strictEqual(res.status, 400, JSON.stringify(res.body));
+  assert.ok(!getDb().get('SELECT * FROM readings WHERE month = 4 AND year = 2026'));
+});
+
+testCase('a short month only allows the days it actually has', async () => {
+  seed();
+  // February 2026 has 28 days, so the 30th does not exist and must not be offered.
+  const feb30 = await postReading({
+    subscriber_id: 1, old_reading: 300, new_reading: 350, month: 2, year: 2026, date: '2026-02-30',
+  });
+  assert.strictEqual(feb30.status, 400, JSON.stringify(feb30.body));
+  assert.deepStrictEqual(feb30.body.allowed_days, [25, 26, 27, 28]);
+
+  const feb28 = await postReading({
+    subscriber_id: 1, old_reading: 300, new_reading: 350, month: 2, year: 2026, date: '2026-02-28',
+  });
+  assert.strictEqual(feb28.status, 200, JSON.stringify(feb28.body));
+});
+
+testCase('a reading with no date still lands inside the window', async () => {
+  seed();
+  const res = await postReading({
+    subscriber_id: 1, old_reading: 300, new_reading: 350, month: 4, year: 2026,
+  });
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  const row = getDb().get('SELECT date FROM readings WHERE month = 4 AND year = 2026');
+  assert.ok(/^2026-04-(2[5-9]|30)$/.test(row.date), 'got ' + row.date);
+});
+
+testCase('an admin override cannot bypass the reading window', async () => {
+  seed();
+  const res = await postReading({
+    subscriber_id: 1, old_reading: 300, new_reading: 350, month: 4, year: 2026, date: '2026-04-12',
+  }, adminToken);
+  assert.strictEqual(res.status, 400, 'the window is a business rule, not a permission');
+});
+
 async function main() {
   await setup();
   let failed = 0;
