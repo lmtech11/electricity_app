@@ -181,9 +181,18 @@ async function initDatabase() {
   try { dbModule.run("ALTER TABLE users ADD COLUMN neighborhood TEXT DEFAULT ''"); } catch(e) {}
   try { dbModule.run("UPDATE users SET neighborhood = '' WHERE neighborhood IS NULL"); } catch(e) {}
   try { dbModule.run('ALTER TABLE subscribers ADD COLUMN zone_id INTEGER REFERENCES zones(id)'); } catch(e) {}
-  // Migrate existing zone text values to zone_id (handles NULL and 0 values)
+  // A zone row with a blank name is never a real zone. This migration used to treat the office
+  // account's empty zone (users.zone = '') as a zone name, because '' passes "IS NOT NULL", and
+  // inserted a nameless zone for it on the first boot after the office account was created. Drop
+  // any such row and detach whatever pointed at it, so a stray zone cannot reappear in the app.
+  try { dbModule.run("DELETE FROM zones WHERE name IS NULL OR TRIM(name) = ''"); } catch(e) {}
+  try { dbModule.run('UPDATE users SET zone_id = NULL WHERE zone_id IS NOT NULL AND zone_id NOT IN (SELECT id FROM zones)'); } catch(e) {}
+  try { dbModule.run('UPDATE subscribers SET zone_id = NULL WHERE zone_id IS NOT NULL AND zone_id NOT IN (SELECT id FROM zones)'); } catch(e) {}
+  // Migrate existing zone text values to zone_id (handles NULL and 0 values). A blank or
+  // whitespace-only zone is skipped: the office account carries one and belongs to no zone, so it
+  // must keep a NULL zone_id rather than be given a zone of its own.
   try {
-    const zones = dbModule.all('SELECT DISTINCT zone FROM users WHERE zone IS NOT NULL AND (zone_id IS NULL OR zone_id = 0)');
+    const zones = dbModule.all("SELECT DISTINCT zone FROM users WHERE zone IS NOT NULL AND TRIM(zone) <> '' AND (zone_id IS NULL OR zone_id = 0)");
     for (const z of zones) {
       let zoneRow = dbModule.get('SELECT id FROM zones WHERE name = ?', [z.zone]);
       if (!zoneRow) {
@@ -193,7 +202,7 @@ async function initDatabase() {
         dbModule.run('UPDATE users SET zone_id = ? WHERE zone = ? AND (zone_id IS NULL OR zone_id = 0)', [zoneRow.id, z.zone]);
       }
     }
-    const subZones = dbModule.all('SELECT DISTINCT zone FROM subscribers WHERE zone IS NOT NULL AND (zone_id IS NULL OR zone_id = 0)');
+    const subZones = dbModule.all("SELECT DISTINCT zone FROM subscribers WHERE zone IS NOT NULL AND TRIM(zone) <> '' AND (zone_id IS NULL OR zone_id = 0)");
     for (const z of subZones) {
       let zoneRow = dbModule.get('SELECT id FROM zones WHERE name = ?', [z.zone]);
       if (!zoneRow) {
