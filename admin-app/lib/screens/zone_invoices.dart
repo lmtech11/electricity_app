@@ -412,11 +412,15 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     final reasonCtrl = TextEditingController();
     final invoiceId = _toInt(invoice['id']);
     final currentTotal = _toDouble(invoice['total']);
+    // One id for this whole dialog: a retry of the same discount is recognised by the server as a
+    // repeat, so a lost reply cannot cost the client the money twice.
+    final opId = ApiService.newOpId('discount');
 
     showDialog(
       context: context,
       builder: (ctx) {
         double discountAmount = 0;
+        bool submitting = false;
         return StatefulBuilder(
           builder: (ctx, setDialogState) => Directionality(
             textDirection: TextDirection.rtl,
@@ -465,6 +469,10 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
               actions: [
                 TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
                 ElevatedButton(onPressed: () async {
+                  // A double tap on a slow connection posts the discount twice, and the client is
+                  // charged for it. The button is disabled the moment a submit starts, so a second
+                  // tap during the round trip is dropped rather than queued.
+                  if (submitting) return;
                   final amount = double.tryParse(amtCtrl.text);
                   if (amount == null || amount <= 0) {
                     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
@@ -474,20 +482,22 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الخصم أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
                     return;
                   }
+                  setDialogState(() => submitting = true);
                   try {
                     await ApiService.createDiscount({
                       'invoice_id': invoiceId,
                       'amount': amount,
                       'reason': reasonCtrl.text,
-                    });
+                    }, clientOpId: opId);
                     if (!mounted) return;
                     Navigator.pop(ctx);
                     _load();
                   } catch (e) {
                     if (!mounted) return;
+                    setDialogState(() => submitting = false);
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
                   }
-                }, child: const Text('تطبيق')),
+                }, child: Text(submitting ? '...' : 'تطبيق')),
               ],
             ),
           ),

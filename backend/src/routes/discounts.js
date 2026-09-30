@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../database');
-const { auth } = require('../middleware/auth');
+const { auth, adminOnly } = require('../middleware/auth');
+const { replayOf, rememberOp } = require('../lib/idempotency');
 
 const router = express.Router();
 
@@ -12,6 +13,13 @@ router.post('/', auth, (req, res) => {
     const month = now.getMonth() + 1;
     const year = now.getFullYear();
     const userId = req.user.id;
+
+    // A discount is money given away, and a double tap - or a request the app retried because the
+    // reply was lost - used to take it off twice. The client sends a client_op_id, so a repeat of
+    // the same request replays the first answer instead of applying the effect again.
+    const clientOpId = req.body.client_op_id;
+    const prior = replayOf(clientOpId);
+    if (prior) return res.json({ ...prior, already_exists: true });
 
     if (!invoice_id || !amount || amount <= 0) {
       return res.status(400).json({ error: 'رقم الفاتورة والمبلغ مطلوبان' });
@@ -46,7 +54,9 @@ router.post('/', auth, (req, res) => {
     updated.discount = db.get('SELECT COALESCE(SUM(amount), 0) as total_discount FROM discounts WHERE invoice_id = ?', [invoice_id]).total_discount;
     updated.original_amount = updated.total + updated.discount;
 
-    res.json({ message: 'تم تطبيق الخصم', invoice: updated, discount_id: discountId });
+    const result = { message: 'تم تطبيق الخصم', invoice: updated, discount_id: discountId };
+    rememberOp(clientOpId, 'discount_create', userId, result);
+    res.json(result);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'خطأ داخلي' });
@@ -61,11 +71,46 @@ router.get('/subscriber/:id', auth, (req, res) => {
        FROM discounts d 
        LEFT JOIN invoices i ON d.invoice_id = i.id 
        WHERE d.subscriber_id = ? 
-       ORDER BY d.created_at DESC`,
+       ORDER BY d.created_at DESC, d.id DESC`,
       [req.params.id]
     );
     res.json(discounts);
   } catch (err) {
+    res.status(500).json({ error: 'خطأ داخلي' });
+  }
+});
+
+router.delete('/:id', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const id = parseInt(req.params.id);
+    if (Number.isNaN(id)) {
+      return res.status(400).json({ error: 'رقم غير صحيح' });
+    }
+    const discount = db.get('SELECT * FROM discounts WHERE id = ?', [id]);
+    if (!discount) {
+      return res.status(404).json({ error: 'الخصم غير موجود' });
+    }
+    const invoice = db.get('SELECT * FROM invoices WHERE id = ?', [discount.invoice_id]);
+    if (!invoice) {
+      return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    }
+    // Discounts cannot be applied to paid invoices; undoing must keep invariants
+    if (invoice.paid > 0) {
+      return res.status(400).json({ error: 'لا يمكن إلغاء خصم على فاتورة مدفوعة' });
+    }
+    const amount = parseFloat(discount.amount) || 0;
+    const newTotal = parseFloat(invoice.total) + amount;
+    const newRemaining = parseFloat(invoice.remaining) + amount;
+    const status = 'debt';
+    db.run('UPDATE invoices SET total = ?, remaining = ?, status = ? WHERE id = ?', [newTotal, newRemaining, status, discount.invoice_id]);
+    db.run('DELETE FROM discounts WHERE id = ?', [id]);
+    const updated = db.get('SELECT * FROM invoices WHERE id = ?', [discount.invoice_id]);
+    updated.discount = db.get('SELECT COALESCE(SUM(amount), 0) as total_discount FROM discounts WHERE invoice_id = ?', [discount.invoice_id]).total_discount;
+    updated.original_amount = updated.total + updated.discount;
+    res.json({ message: 'تم إلغاء الخصم', invoice: updated });
+  } catch (err) {
+    console.error(err);
     res.status(500).json({ error: 'خطأ داخلي' });
   }
 });

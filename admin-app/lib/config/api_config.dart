@@ -40,6 +40,7 @@ class ApiConfig {
   static String get usersUrl => '$baseUrl/api/users';
   static String userUrl(int id) => '$baseUrl/api/users/$id';
   static String get discountsUrl => '$baseUrl/api/discounts';
+  static String discountUrl(int id) => '$baseUrl/api/discounts/$id';
   static String subscriberDiscountsUrl(int id) => '$baseUrl/api/discounts/subscriber/$id';
   static String pricingUrl(String zone) => '$baseUrl/api/pricing/$zone';
   static String pricingAmpereUrl(String zone, String ampere) => '$baseUrl/api/pricing/$zone/$ampere';

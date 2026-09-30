@@ -21,6 +21,9 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
   bool _showReadings = false;
   bool _showDebts = false;
   bool _showDiscounts = false;
+  /// The discount currently being taken back, so its button can show that it is already working and
+  /// cannot be pressed a second time.
+  int? _reversing;
 
   @override
   void initState() { super.initState(); _load(); }
@@ -35,6 +38,51 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
     } catch (e) { if (mounted) setState(() => _loading = false); }
   }
 
+  /// Asks first, because this puts money back on a bill the client may have already been told is
+  /// smaller, and then does it. The server refuses if the invoice has been paid in the meantime.
+  Future<void> _confirmUndoDiscount(Map<String, dynamic> discount) async {
+    final discountId = _toInt(discount['id']);
+    final amount = _toDouble(discount['amount']);
+    if (discountId <= 0 || _reversing != null) return;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('تراجع عن الخصم'),
+          content: Text(
+              'سيتم إعادة \$${amount.toStringAsFixed(2)} إلى المبلغ المستحق للعميل. هل تريد المتابعة؟'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('تراجع', style: TextStyle(color: Colors.white)),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    setState(() => _reversing = discountId);
+    try {
+      await ApiService.deleteDiscount(discountId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('تم التراجع عن الخصم'), backgroundColor: Colors.green));
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          backgroundColor: Colors.red));
+    } finally {
+      if (mounted) setState(() => _reversing = null);
+    }
+  }
+
   void _showDiscountDialogForInvoice(Map<String, dynamic> invoice) {
     final amtCtrl = TextEditingController();
     final reasonCtrl = TextEditingController();
@@ -42,11 +90,15 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
     final invMonth = _toInt(invoice['month']);
     final invYear = _toInt(invoice['year']);
     final currentTotal = _toDouble(invoice['total']);
+    // One id for this whole dialog: a retry of the same discount is recognised by the server as a
+    // repeat, so a lost reply cannot cost the client the money twice.
+    final opId = ApiService.newOpId('discount');
 
     showDialog(
       context: context,
       builder: (ctx) {
         double discountAmount = 0;
+        bool submitting = false;
         return StatefulBuilder(
           builder: (ctx, setDialogState) => Directionality(
             textDirection: TextDirection.rtl,
@@ -95,6 +147,10 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
               actions: [
                 TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
                 ElevatedButton(onPressed: () async {
+                  // A double tap on a slow connection posts the discount twice, and the client is
+                  // charged for it. The button is disabled the moment a submit starts, so a second
+                  // tap during the round trip is dropped rather than queued.
+                  if (submitting) return;
                   final amount = double.tryParse(amtCtrl.text);
                   if (amount == null || amount <= 0) {
                     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
@@ -104,20 +160,22 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                     ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الخصم أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
                     return;
                   }
+                  setDialogState(() => submitting = true);
                   try {
                     await ApiService.createDiscount({
                       'invoice_id': invoiceId,
                       'amount': amount,
                       'reason': reasonCtrl.text,
-                    });
+                    }, clientOpId: opId);
                     if (!mounted) return;
                     Navigator.pop(ctx);
                     _load();
                   } catch (e) {
                     if (!mounted) return;
+                    setDialogState(() => submitting = false);
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
                   }
-                }, child: const Text('تطبيق')),
+                }, child: Text(submitting ? '...' : 'تطبيق')),
               ],
             ),
           ),
@@ -501,17 +559,32 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                     title: 'سجل الخصومات',
                     isExpanded: _showDiscounts,
                     onToggle: () => setState(() => _showDiscounts = !_showDiscounts),
-                    content: () => _discounts.map((d) => Card(child: ListTile(
-                      title: Text('\$${_toDouble(d['amount']).toStringAsFixed(2)}'),
-                      subtitle: Text.rich(TextSpan(children: [
-                        TextSpan(text: '${d['month']}/${d['year']}'),
-                        if (d['reason'] != null && (d['reason'] as String).isNotEmpty)
-                          TextSpan(text: ' | ${d['reason']}'),
-                        if (d['invoice_id'] == null)
-                          const TextSpan(text: ' | معلق', style: TextStyle(color: Colors.orange)),
-                      ])),
-                      trailing: Text(d['created_at']?.toString().substring(0, 10) ?? '', style: TextStyle(fontSize: 11, color: Colors.grey[400])),
-                    ))).toList(),
+                    content: () => _discounts.map((d) {
+                      final discountId = _toInt(d['id']);
+                      // A discount that was never tied to an invoice (معلق) has nothing to be
+                      // taken back off, so it is shown as a record only.
+                      final reversible = d['invoice_id'] != null && discountId > 0;
+                      return Card(child: ListTile(
+                        title: Text('\$${_toDouble(d['amount']).toStringAsFixed(2)}'),
+                        subtitle: Text.rich(TextSpan(children: [
+                          TextSpan(text: '${d['month']}/${d['year']}'),
+                          if (d['reason'] != null && (d['reason'] as String).isNotEmpty)
+                            TextSpan(text: ' | ${d['reason']}'),
+                          if (d['invoice_id'] == null)
+                            const TextSpan(text: ' | معلق', style: TextStyle(color: Colors.orange)),
+                        ])),
+                        trailing: reversible
+                          ? TextButton.icon(
+                              icon: const Icon(Icons.undo, size: 16, color: Colors.red),
+                              label: const Text('تراجع', style: TextStyle(color: Colors.red)),
+                              onPressed: _reversing == discountId
+                                  ? null
+                                  : () => _confirmUndoDiscount(d),
+                            )
+                          : Text(d['created_at']?.toString().substring(0, 10) ?? '',
+                              style: TextStyle(fontSize: 11, color: Colors.grey[400])),
+                      ));
+                    }).toList(),
                   ),
               ]),
             ),

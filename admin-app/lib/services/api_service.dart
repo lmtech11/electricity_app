@@ -1,9 +1,24 @@
 import 'dart:convert';
+import 'dart:math';
 import 'package:http/http.dart' as http;
 import '../config/api_config.dart';
 import 'auth_service.dart';
 
 class ApiService {
+  static final _random = Random();
+
+  /// An identifier for one intended money change, so the server can recognise a repeat.
+  ///
+  /// It is generated once when the office worker starts the job, not once per attempt. If the reply
+  /// to a request is lost, the screen cannot tell whether the discount landed, and pressing the
+  /// button again would otherwise charge the client for it twice. Handing the server the same id
+  /// on the retry makes it answer with the first result instead of applying the change again.
+  static String newOpId(String kind) {
+    final stamp = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+    final salt = _random.nextInt(1 << 32).toRadixString(36);
+    return '$kind-$stamp-$salt';
+  }
+
   static Future<Map<String, String>> _h() async =>
       await AuthService.getAuthHeaders();
 
@@ -261,11 +276,18 @@ class ApiService {
     await _delete(ApiConfig.userUrl(id));
   }
 
-  static Future<Map<String, dynamic>> createDiscount(Map<String, dynamic> data) async =>
-      await _post(ApiConfig.discountsUrl, body: data);
+  /// [clientOpId] should be the same for every attempt at one discount, so a request the server
+  /// already applied is answered with its first result rather than applied a second time.
+  static Future<Map<String, dynamic>> createDiscount(Map<String, dynamic> data, {String? clientOpId}) async =>
+      await _post(ApiConfig.discountsUrl, body: {...data, if (clientOpId != null) 'client_op_id': clientOpId});
 
   static Future<List<dynamic>> getSubscriberDiscounts(int subscriberId) async =>
       await _get(ApiConfig.subscriberDiscountsUrl(subscriberId));
+
+  /// Takes a discount back off an invoice. A discount applied by mistake is otherwise permanent:
+  /// there was no way to undo one, so the correction meant editing the database by hand.
+  static Future<Map<String, dynamic>> deleteDiscount(int discountId) async =>
+      await _delete(ApiConfig.discountUrl(discountId));
 
   static Future<List<dynamic>> getPricing(String zone) async =>
       await _get(ApiConfig.pricingUrl(zone));
