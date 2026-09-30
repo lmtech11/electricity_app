@@ -391,7 +391,7 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         child: Column(children: [
           Text(title, style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: color), textAlign: TextAlign.center),
           const SizedBox(height: 4),
-          Text('\$${total.toStringAsFixed(0)}', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
+          Text('\$${total.toStringAsFixed(2)}', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
           Text('$count فاتورة', style: TextStyle(fontSize: 10, color: Colors.grey[600])),
         ]),
       ),
@@ -555,7 +555,7 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
   Widget _amountCol(String label, double amount, Color color) {
     return Expanded(child: Column(children: [
       Text(label, style: TextStyle(fontSize: 10, color: Colors.grey[600])),
-      Text('\$${amount.toStringAsFixed(0)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
+      Text('\$${amount.toStringAsFixed(2)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
     ]));
   }
 

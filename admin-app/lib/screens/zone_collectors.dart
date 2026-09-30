@@ -222,7 +222,7 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
                 ])),
                 Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
                   Text('جبى من هذا الشهر', style: TextStyle(fontSize: 11, color: Colors.grey[600])),
-                  Text('\$${monthCollected.toStringAsFixed(0)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.green)),
+                  Text('\$${monthCollected.toStringAsFixed(2)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.green)),
                 ]),
               ]),
               const SizedBox(height: 10),
@@ -250,7 +250,7 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
                     _statusIcon(s['status'] as String?),
                     const SizedBox(width: 4),
                     Expanded(child: Text('${s['subscriber_name'] ?? ''}${s['meter_number'] != null ? '  (${s['meter_number']})' : ''}', style: const TextStyle(fontSize: 13))),
-                    Text('\$${((s['amount'] as num?) ?? 0).toStringAsFixed(0)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                    Text('\$${((s['amount'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
                   ]),
                 )),
                 if (remaining > 0)

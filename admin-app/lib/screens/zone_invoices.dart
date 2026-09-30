@@ -534,7 +534,7 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
         child: Column(children: [
           Text(title, style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: color), textAlign: TextAlign.center),
           const SizedBox(height: 4),
-          Text('\$${total.toStringAsFixed(0)}', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
+          Text('\$${total.toStringAsFixed(2)}', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
           Text('$count فاتورة', style: TextStyle(fontSize: 10, color: Colors.grey[600])),
         ]),
       ),
@@ -820,11 +820,29 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
             const SizedBox(height: 4),
             const Text('ال Closer هو المكتب، وتُسجّل قيمة التحصيل في حساب المكتب.', style: TextStyle(fontSize: 12, color: Colors.grey)),
             const SizedBox(height: 12),
-            TextField(
-              controller: amountCtl,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(labelText: 'المبلغ المُدفوع الآن (فارغ = الإجمالي)', border: OutlineInputBorder()),
-            ),
+            // Nothing left to collect: the whole bill was discounted away. The amount box is hidden
+            // rather than shown disabled, because there is no amount to enter and asking for one
+            // is what made this look unclosable.
+            if (remaining > 0.005)
+              TextField(
+                controller: amountCtl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'المبلغ المُدفوع الآن (فارغ = الإجمالي)', border: OutlineInputBorder()),
+              )
+            else
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.green.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.green),
+                ),
+                child: const Text(
+                  'لا يوجد مبلغ مستحق على هذه الفاتورة (تم تطبيق خصم كامل). سيتم إغلاقها وتسجيلها كمستحقة.',
+                  style: TextStyle(fontSize: 12, color: Colors.green),
+                ),
+              ),
             const SizedBox(height: 8),
             TextField(controller: noteCtl, decoration: const InputDecoration(labelText: 'ملاحظة', border: OutlineInputBorder())),
           ]),
@@ -837,15 +855,27 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     );
     if (confirmed != true) return;
     final raw = amountCtl.text.trim();
+    // A discount can forgive the whole bill, leaving nothing to take. The receipt still has to be
+    // closable, or the invoice stays open forever with no way out, so a zero balance is closed as
+    // settled rather than rejected as an invalid amount. Anything the worker actually types is
+    // still validated.
+    final fullyDiscounted = remaining <= 0.005;
     final amount = raw.isEmpty ? remaining : double.tryParse(raw);
-    if (amount == null || amount <= 0) {
+    if (amount == null) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ غير صالح'), backgroundColor: Colors.red));
+      return;
+    }
+    if (!fullyDiscounted && amount <= 0) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ غير صالح'), backgroundColor: Colors.red));
       return;
     }
     try {
       await ApiService.closeInvoice(_toInt(inv['id']), amount: amount, note: noteCtl.text.trim());
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تم إغلاق الفاتورة وتسجيلها في حساب المكتب'), backgroundColor: Colors.green));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(fullyDiscounted ? 'تم إغلاق الفاتورة (مبلغ مستحق صفر)' : 'تم إغلاق الفاتورة وتسجيلها في حساب المكتب'),
+          backgroundColor: Colors.green,
+        ));
       }
       _load();
       if (mounted) _printInvoice(inv, periodLabel: periodLabel, isPaid: true);
@@ -1182,7 +1212,7 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
   Widget _amountCol(String label, double amount, Color color) {
     return Expanded(child: Column(children: [
       Text(label, style: TextStyle(fontSize: 10, color: Colors.grey[600])),
-      Text('\$${amount.toStringAsFixed(0)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
+      Text('\$${amount.toStringAsFixed(2)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
       Text(ReceiptPdf.pounds(amount, _rate), style: TextStyle(fontSize: 10, color: Colors.grey[600])),
     ]));
   }

@@ -457,7 +457,35 @@ router.post('/:id/close', auth, adminOnly, (req, res) => {
     if (requested > due + 0.005) {
       return res.status(400).json({ error: 'المبلغ أكبر من المتبقي على الفاتورة' });
     }
-    if (due <= 0) return res.status(400).json({ error: 'الفاتورة مسددة بالكامل' });
+
+    // Nothing is left to take: a discount forgave the whole bill. The receipt still has to be
+    // closable, because refusing left the invoice open with no way to settle it. So the invoice is
+    // marked settled and its debt is cleared.
+    //
+    // No collection is booked, and that is deliberate. A forgiven bill is not money received, and a
+    // zero row in receipt_payments would be totalled later as income. The discount itself is the
+    // record of why the bill was forgiven, so the closing note points back at it.
+    if (due <= 0) {
+      const m = invoice.month, y = invoice.year;
+      db.run("UPDATE invoices SET paid = ?, remaining = 0, status = 'paid' WHERE id = ?",
+        [toNum(invoice.total), id]);
+      if (m != null && y != null) {
+        db.run('UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
+          [invoice.subscriber_id, m, y]);
+      }
+      return res.json({
+        success: true,
+        invoice_id: id,
+        amount: 0,
+        total: toNum(invoice.total),
+        paid: toNum(invoice.total),
+        remaining: 0,
+        status: 'paid',
+        fully_discounted: true,
+        note: req.body.note || 'أُغلقت بخصم كامل - لا يوجد مبلغ مستحق',
+        collector_id: getOfficeId(db),
+      });
+    }
 
     const amount = requested > 0 ? requested : due;
     const newPaid = toNum(invoice.paid) + amount;

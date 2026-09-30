@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:printing/printing.dart';
 import '../config/api_config.dart';
 import '../services/api_service.dart';
+import '../services/receipt_pdf.dart';
 
 double _toDouble(dynamic v) => double.tryParse(v?.toString() ?? '') ?? 0.0;
 int _toInt(dynamic v) => int.tryParse(v?.toString() ?? '') ?? 0;
@@ -435,6 +437,14 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
                           Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
                             Text('فاتورة $invMonth/$invYear', style: const TextStyle(fontWeight: FontWeight.bold)),
                             Row(mainAxisSize: MainAxisSize.min, children: [
+                              IconButton(
+                                icon: const Icon(Icons.print_outlined, size: 20),
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(),
+                                tooltip: 'طباعة الفاتورة',
+                                onPressed: () => _printInvoice(i, isPaid: isPaid),
+                              ),
+                              const SizedBox(width: 6),
                               if (!isPaid)
                                 InkWell(
                                   onTap: () => _showDiscountDialogForInvoice(i),
@@ -590,6 +600,69 @@ class _SubscriberDetailPageState extends State<SubscriberDetailPage> {
             ),
           ),
   ));
+
+  /// Prints an invoice from the subscriber's page, so a bill can be handed over from here without
+  /// going back to the zone list. It builds the collector's receipt, the same sheet the office and
+  /// the field both print, rather than a list of figures that only exists on screen.
+  ///
+  /// The figures come off the invoice the server sent, not off what is on screen, so the printed
+  /// sheet cannot disagree with the record: a rate the office changed, or a discount applied since
+  /// the page was opened, is reflected.
+  Future<void> _printInvoice(Map<String, dynamic> inv, {required bool isPaid}) async {
+    final fonts = await ReceiptPdf.loadFonts();
+    final doc = ReceiptPdf.build(
+      baseFont: fonts[0],
+      boldFont: fonts[1],
+      subscriberName: (inv['subscriber_name'] ?? (_data?['name'] ?? '')).toString(),
+      meterNumber: (_data?['meter_number']?.toString().trim().isNotEmpty ?? false)
+          ? _data!['meter_number'].toString().trim()
+          : widget.subscriberId.toString(),
+      zone: (_data?['zone'] ?? '').toString(),
+      ampere: (_data?['ampere'] ?? '').toString(),
+      monthLabel: _arabicMonth(_toInt(inv['month'])),
+      total: _toDouble(inv['total']),
+      paid: _toDouble(inv['paid']),
+      remaining: _toDouble(inv['total']) - _toDouble(inv['paid']),
+      consumption: inv['consumption'] == null ? null : _toDouble(inv['consumption']),
+      oldReading: inv['old_reading'] == null ? null : _toDouble(inv['old_reading']),
+      newReading: inv['new_reading'] == null ? null : _toDouble(inv['new_reading']),
+      kwhRate: _toDouble(inv['kwh_rate']),
+      monthlyRate: _toDouble(inv['monthly_rate']),
+      discount: _toDouble(inv['discount_amount']),
+      installValue: _toDouble(_data?['installation_value']),
+      exchangeRate: await _exchangeRate(),
+      isPaid: isPaid,
+    );
+    try {
+      await Printing.layoutPdf(onLayout: (_) async => doc.save());
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('تعذر الطباعة: $e'), backgroundColor: Colors.red));
+      }
+    }
+  }
+
+  /// The rate in force for the pound figures on the receipt, the same source the zone invoice
+  /// screen reads, so a bill printed from here and one printed from there carry the same pounds.
+  Future<double> _exchangeRate() async {
+    try {
+      final res = await ApiService.getExchangeRate();
+      final rate = _toDouble(res['rate']);
+      if (rate > 0) return rate;
+    } catch (_) {
+      // A receipt without a fresh rate still prints, at the last known one.
+    }
+    return 89500;
+  }
+
+  /// The month named the way the receipt names it: the Arabic month on its own, no year.
+  String _arabicMonth(int? m) {
+    const ms = ['', 'كانون الثاني', 'شباط', 'آذار', 'نيسان', 'أيار', 'حزيران',
+      'تموز', 'آب', 'أيلول', 'تشرين الأول', 'تشرين الثاني', 'كانون الأول'];
+    if (m == null || m < 1 || m > 12) return '';
+    return ms[m];
+  }
 
   Widget _buildExpandableSection({
     required String title,

@@ -76,7 +76,7 @@ class _CollectorsScreenState extends State<CollectorsScreen> {
                 Text(c['name'] ?? '', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                 Text(c['zone'] ?? c['collector_zone'] ?? '', style: TextStyle(color: Colors.grey[600], fontSize: 13)),
               ])),
-              Text('\$${monthCollected.toStringAsFixed(0)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.green)),
+              Text('\$${monthCollected.toStringAsFixed(2)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.green)),
             ]),
             const SizedBox(height: 8),
             Row(children: [
@@ -120,7 +120,7 @@ class _CollectorsScreenState extends State<CollectorsScreen> {
                   _statusIcon(s['status'] as String?),
                   const SizedBox(width: 4),
                   Expanded(child: Text(s['name'] ?? '', style: const TextStyle(fontSize: 13))),
-                  Text('\$${((s['amount_paid'] as num?) ?? 0).toStringAsFixed(0)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                  Text('\$${((s['amount_paid'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
                 ]),
               )),
             if (remaining > 0)

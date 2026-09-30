@@ -44,6 +44,10 @@ router.post('/', auth, (req, res) => {
     const newTotal = invoice.total - amount;
     const newRemaining = Math.max(0, invoice.remaining - amount);
 
+    // The status is deliberately left alone. A discount that forgives the whole bill leaves nothing
+    // owed, but the invoice stays open until the office closes the receipt, and the close button is
+    // only offered on an open invoice. Marking it paid here would hide that button and strand the
+    // receipt.
     db.run('UPDATE invoices SET total = ?, remaining = ? WHERE id = ?', [newTotal, newRemaining, invoice_id]);
     const discountId = db.insert(
       'INSERT INTO discounts (subscriber_id, invoice_id, amount, reason, month, year, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
