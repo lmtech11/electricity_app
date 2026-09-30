@@ -31,6 +31,58 @@ function supersedeNormalInvoices(db, readingId, subscriberId, month, year, speci
   return normals.map(n => n.id);
 }
 
+/**
+ * The zone name a pricing tier is filed under.
+ *
+ * Some callers still pass the old latin zone ids, and pricing rows are saved under the Arabic
+ * name, so an alias is looked up before the tier search or the rate would come back as nothing.
+ */
+function pricingZoneName(zone) {
+  if (zone === 'barouk') return 'الباروك';
+  if (zone === 'baissour') return 'بيصور';
+  return zone;
+}
+
+/**
+ * The subscriber's meter rating as a tier label.
+ *
+ * The rating is a number on some rows and a string on others, and a tier is only ever found by its
+ * label, so it is normalised once here rather than in each route that needs it.
+ */
+function ampereLabel(ampere) {
+  if (typeof ampere === 'number') return `${Math.round(ampere)}A`;
+  if (typeof ampere === 'string' && ampere.trim()) return ampere.trim();
+  return '0A';
+}
+
+/**
+ * Attaches `kwh_rate` and `monthly_rate` to an invoice row: the prices actually charged for it.
+ *
+ * A special invoice carries its own prices and deliberately ignores the zone settings, so it shows
+ * those. Everything else is billed at the zone's tier for the subscriber's meter rating, with the
+ * rate saved on the subscriber as a fallback for a zone with no tier row.
+ */
+function attachRates(db, invoice) {
+  if (!invoice) return invoice;
+  invoice.ampere = ampereLabel(invoice.ampere);
+  if (Number(invoice.is_special) === 1) {
+    invoice.kwh_rate = toNum(invoice.special_kwh_rate);
+    invoice.monthly_rate = toNum(invoice.special_subscription);
+    return invoice;
+  }
+  const tier = findPricing(db, pricingZoneName(invoice.zone), invoice.ampere);
+  invoice.kwh_rate = tier ? toNum(tier.kwh_rate) : 0;
+  // A tier saved as 0 is a tier that was never filled in, so the subscriber's own rate is the
+  // better answer than charging nothing.
+  invoice.monthly_rate = tier ? toNum(tier.monthly_rate) || toNum(invoice.monthly_rate) : toNum(invoice.monthly_rate);
+  return invoice;
+}
+
+function attachRatesToAll(db, invoices) {
+  for (const inv of invoices) attachRates(db, inv);
+  return invoices;
+}
+
 router.get('/', auth, (req, res) => {
   try {
     const db = getDb();
@@ -91,6 +143,7 @@ router.get('/', auth, (req, res) => {
     };
 
     const invoices = db.all(`SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.neighborhood, s.phone as subscriber_phone, s.is_active, s.installation_value, s.installation_paid, u.name as collector_name, r.month, r.year, r.old_reading, r.new_reading, r.consumption, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount${from}${where} ORDER BY i.id DESC`, params);
+    attachRatesToAll(db, invoices);
 
     if (req.query.debtors === 'true' || req.query.debtors === '1') {
       const hoods = (neighborhood || '').split(',').map(h => h.trim()).filter(Boolean);
@@ -165,20 +218,7 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
     if (req.user.role === 'collector' && Number(invoice.is_special) === 1) {
       return res.json({ exists: false });
     }
-    const ampereLabel = (() => {
-      const v = invoice.ampere;
-      if (typeof v === 'number') return Math.round(v) + 'A';
-      if (typeof v === 'string' && v.trim()) return v.trim();
-      return '0A';
-    })();
-    const pricingZone = invoice.zone === 'barouk' ? 'الباروك' : invoice.zone === 'baissour' ? 'بيصور' : invoice.zone;
-    const pricing = findPricing(db, pricingZone, ampereLabel);
-    if (pricing) {
-      invoice.kwh_rate = pricing.kwh_rate;
-      invoice.monthly_rate = pricing.monthly_rate;
-    } else {
-      invoice.kwh_rate = 0;
-    }
+    attachRates(db, invoice);
     const discount = db.get('SELECT COALESCE(SUM(amount), 0) as total_discount FROM discounts WHERE invoice_id = ?', [invoice.id]);
     invoice.discount = discount ? discount.total_discount : 0;
     invoice.original_amount = invoice.total + invoice.discount;
@@ -198,6 +238,7 @@ router.get('/:id', auth, (req, res) => {
       JOIN readings r ON i.reading_id = r.id
       LEFT JOIN users u ON r.collector_id = u.id WHERE i.id = ?`, [req.params.id]);
     if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    attachRates(db, invoice);
     // Special invoices stay private to the admin. A collector guessing an id must not be able to
     // open one, so it is reported as not found rather than as forbidden.
     if (req.user.role === 'collector' && Number(invoice.is_special) === 1) {
@@ -208,20 +249,8 @@ router.get('/:id', auth, (req, res) => {
       return res.status(404).json({ error: 'الفاتورة غير موجودة' });
     }
 
-    function ampToStr(v) {
-      if (typeof v === 'number') return Math.round(v) + 'A';
-      if (typeof v === 'string' && v.trim()) return v.trim();
-      return '0A';
-    }
-    const ampereLabel = ampToStr(invoice.ampere);
-    const pricingZone = invoice.zone === 'barouk' ? 'الباروك' : invoice.zone === 'baissour' ? 'بيصور' : invoice.zone;
-    const pricing = findPricing(db, pricingZone, ampereLabel);
-    if (pricing) {
-      invoice.kwh_rate = pricing.kwh_rate;
-      invoice.monthly_rate = pricing.monthly_rate;
-    } else {
-      invoice.kwh_rate = 0;
-    }
+    // The prices are not worked out again here. attachRates above already resolved them, and a
+    // second lookup from the zone settings would overwrite a special invoice's own prices.
 
     const discount = db.get('SELECT COALESCE(SUM(amount), 0) as total_discount FROM discounts WHERE invoice_id = ?', [invoice.id]);
     invoice.discount = discount ? discount.total_discount : 0;
@@ -271,21 +300,7 @@ router.post('/', auth, (req, res) => {
       WHERE i.id = ?
     `, [id]);
 
-    function ampToStr(v) {
-      if (typeof v === 'number') return Math.round(v) + 'A';
-      if (typeof v === 'string' && v.trim()) return v.trim();
-      return '0A';
-    }
-    const ampereLabel = ampToStr(sub.ampere);
-    const pricingZone = sub.zone === 'barouk' ? 'الباروك' : sub.zone === 'baissour' ? 'بيصور' : sub.zone;
-    const pricing = findPricing(db, pricingZone, ampereLabel);
-    if (pricing) {
-      invoice.kwh_rate = pricing.kwh_rate;
-      invoice.monthly_rate = pricing.monthly_rate;
-    } else {
-      invoice.kwh_rate = 0;
-      invoice.monthly_rate = 0;
-    }
+    attachRates(db, invoice);
 
     const discount = db.get(
       'SELECT COALESCE(SUM(amount), 0) as total_discount FROM discounts WHERE invoice_id = ?',
@@ -322,14 +337,10 @@ router.post('/generate-batch', auth, (req, res) => {
     let totalAmount = 0;
 
     for (const reading of readings) {
-      const ampereLabel = (() => {
-        const v = reading.ampere;
-        if (typeof v === 'number') return Math.round(v) + 'A';
-        if (typeof v === 'string' && v.trim()) return v.trim();
-        return '0A';
-      })();
-      const pricingZone = reading.sub_zone === 'barouk' ? 'الباروك' : reading.sub_zone === 'baissour' ? 'بيصور' : reading.sub_zone;
-      const pricing = findPricing(db, pricingZone, ampereLabel);
+      // The same normalisation the receipt uses, so a bill raised here and a bill printed there
+      // are priced off one and the same tier.
+      const rating = ampereLabel(reading.ampere);
+      const pricing = findPricing(db, pricingZoneName(reading.sub_zone), rating);
 
       let amountDue = 0;
       if (pricing) {
@@ -631,6 +642,9 @@ router.get('/special/list', auth, (req, res) => {
        ${where}
        ORDER BY i.id DESC`,
       params);
+    // A special invoice is billed at its own prices, so the list hands those over under the same
+    // two names the receipt reads.
+    attachRatesToAll(db, rows);
     res.json(rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

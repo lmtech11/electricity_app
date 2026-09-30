@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
 import '../services/api_service.dart';
 import '../services/receipt_pdf.dart';
+import '../utils/invoice_search.dart';
 import '../utils/special_invoice_counters.dart';
 import '../widgets/month_year_filter.dart';
 
@@ -31,10 +32,57 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
   List<dynamic> _specialInvoices = [];
   bool _loadingSpecial = false;
 
-  String get _arabicZone => widget.zoneName == 'barouk' ? 'الباروك' : widget.zoneName == 'baissour' ? 'بيصور' : widget.zoneName;
+  // The search box. Filtering happens on the rows already loaded, so typing is instant and does
+  // not ask the server for every keystroke.
+  final TextEditingController _searchCtl = TextEditingController();
+  String _searchQuery = '';
 
   @override
-  void initState() { super.initState(); _loadCollectors(); _load(); }
+  void dispose() {
+    _searchCtl.dispose();
+    super.dispose();
+  }
+
+  /// The invoices on screen, narrowed by whatever is in the search box. Each tab searches its own
+  /// list, so a name typed on الفواتير الخاصة is not also tested against the ordinary bills.
+  List<dynamic> get _visibleInvoices =>
+      _showSpecial ? InvoiceSearch.filter(_specialInvoices, _searchQuery) : InvoiceSearch.filter(_invoices, _searchQuery);
+
+  String get _arabicZone => widget.zoneName == 'barouk' ? 'الباروك' : widget.zoneName == 'baissour' ? 'بيصور' : widget.zoneName;
+
+  /// The dollar-to-pound rate, held for a day the way the collector app holds it so a page load or
+  /// a batch of prints does not ask the server for it every time.
+  static double? _cachedExchangeRate;
+  static DateTime? _cachedAt;
+  double _rate = 89500;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCollectors();
+    _load();
+    _loadExchangeRate();
+  }
+
+  Future<void> _loadExchangeRate() async {
+    final held = _cachedExchangeRate;
+    final since = _cachedAt;
+    if (held != null && since != null && DateTime.now().difference(since).inHours < 24) {
+      if (mounted) setState(() => _rate = held);
+      return;
+    }
+    try {
+      final data = await ApiService.getExchangeRate();
+      final fetched = (data['rate'] as num?)?.toDouble();
+      if (fetched != null && fetched > 0) {
+        _cachedExchangeRate = fetched;
+        _cachedAt = DateTime.now();
+        if (mounted) setState(() => _rate = fetched);
+      }
+    } catch (_) {
+      // A receipt without a fresh rate still prints, at the last known one.
+    }
+  }
 
   @override
   void didChangeDependencies() { super.didChangeDependencies(); _loadCollectors(); _load(); }
@@ -298,6 +346,8 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                         )),
                         const SizedBox(height: 12),
                         _buildFilterRow(),
+                        const SizedBox(height: 10),
+                        _buildSearchBar(),
                       ] else ...[
                         const SizedBox(height: 12),
                         _buildSummaryRow(),
@@ -305,6 +355,8 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                         _buildStatusTabs(),
                         const SizedBox(height: 10),
                         _buildFilterRow(),
+                        const SizedBox(height: 10),
+                        _buildSearchBar(),
                       ],
                     ]),
                   ),
@@ -568,14 +620,44 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     );
   }
 
+  Widget _buildSearchBar() {
+    final searching = _searchQuery.trim().isNotEmpty;
+    return TextField(
+      controller: _searchCtl,
+      onChanged: (v) => setState(() => _searchQuery = v),
+      textInputAction: TextInputAction.search,
+      decoration: InputDecoration(
+        isDense: true,
+        filled: true,
+        fillColor: Colors.grey[100],
+        hintText: 'ابحث باسم المشترك أو رقم العداد أو رقم الفاتورة',
+        prefixIcon: const Icon(Icons.search, size: 20),
+        suffixIcon: searching
+            ? IconButton(
+                icon: const Icon(Icons.clear, size: 18),
+                tooltip: 'مسح البحث',
+                onPressed: () {
+                  _searchCtl.clear();
+                  setState(() => _searchQuery = '');
+                },
+              )
+            : null,
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+        contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+      ),
+    );
+  }
+
   Widget _buildInvoiceList() {
     if (_invoices.isEmpty) {
       return const Center(child: Text('لا توجد فواتير', style: TextStyle(color: Colors.grey)));
     }
+    final rows = _visibleInvoices;
+    if (rows.isEmpty) return _noResults();
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-      itemCount: _invoices.length,
-      itemBuilder: (ctx, i) => _buildInvoiceCard(_invoices[i]),
+      itemCount: rows.length,
+      itemBuilder: (ctx, i) => _buildInvoiceCard(rows[i]),
     );
   }
 
@@ -679,19 +761,29 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
       baseFont: fonts[0],
       boldFont: fonts[1],
       subscriberName: (inv['subscriber_name'] ?? '').toString(),
-      meterNumber: inv['meter_number']?.toString(),
+      // A client with no meter number on file is shown their id, as the collector shows it.
+      meterNumber: (inv['meter_number']?.toString().trim().isNotEmpty ?? false)
+          ? inv['meter_number'].toString().trim()
+          : inv['subscriber_id']?.toString(),
+
       zone: inv['zone']?.toString(),
-      phone: inv['subscriber_phone']?.toString(),
+      ampere: inv['ampere']?.toString(),
+      // The collector's sheet names the month on its own, with no year, so this is not the wider
+      // "أيلول 2026" label the close dialog uses.
+      monthLabel: _arabicMonth(inv['month']),
       total: _toDouble(inv['total']),
       paid: _toDouble(inv['paid']),
       remaining: _toDouble(inv['total']) - _toDouble(inv['paid']),
       consumption: inv['consumption'] == null ? null : _toDouble(inv['consumption']),
       oldReading: inv['old_reading'] == null ? null : _toDouble(inv['old_reading']),
       newReading: inv['new_reading'] == null ? null : _toDouble(inv['new_reading']),
-      subscription: inv['special_subscription'] == null ? null : _toDouble(inv['special_subscription']),
-      kwhRate: inv['special_kwh_rate'] == null ? null : _toDouble(inv['special_kwh_rate']),
-      periodLabel: periodLabel,
-      invoiceNumber: inv['invoice_number']?.toString(),
+      // Sent by the server for every invoice, so these are the prices actually charged and they
+      // match what the collector's copy of the same receipt prints.
+      kwhRate: _toDouble(inv['kwh_rate']),
+      monthlyRate: _toDouble(inv['monthly_rate']),
+      discount: _toDouble(inv['discount_amount']),
+      installValue: _toDouble(inv['installation_value']),
+      exchangeRate: _rate,
       isPaid: isPaid,
     );
     try {
@@ -757,12 +849,34 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     if (_specialInvoices.isEmpty) {
       return const Center(child: Text('لا توجد فواتير خاصة', style: TextStyle(color: Colors.grey)));
     }
+    final rows = _visibleInvoices;
+    if (rows.isEmpty) return _noResults();
     return RefreshIndicator(
       onRefresh: _loadSpecial,
       child: ListView.builder(
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-        itemCount: _specialInvoices.length,
-        itemBuilder: (ctx, i) => _buildSpecialCard(_specialInvoices[i]),
+        itemCount: rows.length,
+        itemBuilder: (ctx, i) => _buildSpecialCard(rows[i]),
+      ),
+    );
+  }
+
+  /// What the page shows when the list has rows but the search has ruled all of them out.
+  Widget _noResults() {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text('لا توجد نتائج', style: TextStyle(color: Colors.grey, fontSize: 15)),
+          const SizedBox(height: 6),
+          Text('لا فاتورة تطابق "$_searchQuery"', textAlign: TextAlign.center, style: const TextStyle(color: Colors.grey, fontSize: 12)),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () { _searchCtl.clear(); setState(() => _searchQuery = ''); },
+            icon: const Icon(Icons.clear, size: 16),
+            label: const Text('مسح البحث'),
+          ),
+        ],
       ),
     );
   }
@@ -792,9 +906,13 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
           _infoRow('العداد', inv['meter_number']?.toString() ?? ''),
           const SizedBox(height: 2),
           _infoRow('الشهر', periodLabel),
-          _infoRow('الاشتراك الشهري', '\$${_toDouble(inv['special_subscription']).toStringAsFixed(2)}'),
-          _infoRow('سعر الكيلوواط', '\$${_toDouble(inv['special_kwh_rate']).toStringAsFixed(2)}'),
-          if (inv['consumption'] != null) _infoRow('المصرف', _toDouble(inv['consumption']).toStringAsFixed(0)),
+          _infoRow('الاشتراك الشهري', _bothCurrencies(_toDouble(inv['special_subscription']))),
+          _infoRow('سعر الكيلوواط', _bothCurrencies(_toDouble(inv['special_kwh_rate']))),
+          // The same three counter lines the collector's bill shows, rather than the old single
+          // "المصرف" line, so an office bill and a field bill read the same.
+          if (inv['old_reading'] != null) _infoRow('العداد السابق', _toDouble(inv['old_reading']).toStringAsFixed(0)),
+          if (inv['new_reading'] != null) _infoRow('العداد الحالي', _toDouble(inv['new_reading']).toStringAsFixed(0)),
+          if (inv['consumption'] != null) _infoRow('الكيلووات المستهلكة', _toDouble(inv['consumption']).toStringAsFixed(0)),
           const Divider(height: 12),
           Row(children: [
             _amountCol('الإجمالي', total, Colors.black),
@@ -1047,10 +1165,15 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     );
   }
 
+  /// A figure in both currencies, the way the collector's receipt prints it: the dollars with the
+  /// pounds beside them.
+  String _bothCurrencies(double amount) => '${ReceiptPdf.money(amount)}  ${ReceiptPdf.pounds(amount, _rate)}';
+
   Widget _amountCol(String label, double amount, Color color) {
     return Expanded(child: Column(children: [
       Text(label, style: TextStyle(fontSize: 10, color: Colors.grey[600])),
       Text('\$${amount.toStringAsFixed(0)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
+      Text(ReceiptPdf.pounds(amount, _rate), style: TextStyle(fontSize: 10, color: Colors.grey[600])),
     ]));
   }
 
