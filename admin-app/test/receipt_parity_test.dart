@@ -203,6 +203,62 @@ void main() {
     });
   });
 
+  group('Arabic is not printed mirrored', () {
+    late pw.Font base;
+    late pw.Font bold;
+
+    setUpAll(() async {
+      final bytes = await _loadFontBytes();
+      base = pw.Font.ttf(ByteData.sublistView(bytes));
+      bold = pw.Font.ttf(ByteData.sublistView(bytes));
+    });
+
+    test('a value with no Arabic is laid out left to right', () {
+      expect(ReceiptPdf.isLatinish('12/3456'), isTrue, reason: 'a meter number keeps its order');
+      expect(ReceiptPdf.isLatinish('30/09/2026'), isTrue, reason: 'a date keeps its order');
+      expect(ReceiptPdf.isLatinish(r'$60.00'), isTrue, reason: 'an amount keeps its order');
+    });
+
+    test('a value holding Arabic is left to the page direction', () {
+      expect(ReceiptPdf.isLatinish('أيلول'), isFalse, reason: 'a month is Arabic');
+      expect(ReceiptPdf.isLatinish('أحمد المالح'), isFalse, reason: 'a name is Arabic');
+      expect(ReceiptPdf.isLatinish('5,370,000 ل.ل'), isFalse, reason: 'the pounds line ends in Arabic');
+    });
+
+    // The failure this pins down is invisible to a test that only reads labels: package:pdf emits
+    // the characters of an Arabic string in logical order with left-to-right advances, so forcing
+    // an Arabic value to ltr prints the word mirrored. The direction handed to each value is the
+    // whole fix, so that is what is asserted here.
+    test('each value is given a direction that can actually render it', () {
+      final rows = ReceiptPdf.receiptRows(
+        baseFont: base,
+        boldFont: bold,
+        subscriberName: 'أحمد المالح',
+        meterNumber: '12/3456',
+        ampere: '50A',
+        monthLabel: 'أيلول',
+        total: 60,
+        kwhRate: 0.40,
+        monthlyRate: 12,
+        exchangeRate: 89500,
+        date: '30/09/2026',
+      );
+
+      final directions = <String, pw.TextDirection?>{};
+      for (final row in rows) {
+        for (final t in _textsWithDirection(row)) {
+          directions.putIfAbsent(t.$1, () => t.$2);
+        }
+      }
+
+      expect(directions['أحمد المالح'], isNull, reason: 'a name must keep the page direction or it prints mirrored');
+      expect(directions['أيلول'], isNull, reason: 'a month must keep the page direction or it prints mirrored');
+      expect(directions['12/3456'], pw.TextDirection.ltr, reason: 'a meter number stays left to right');
+      expect(directions['50A'], pw.TextDirection.ltr, reason: 'a rating stays left to right');
+      expect(directions['30/09/2026'], pw.TextDirection.ltr, reason: 'a date stays left to right');
+    });
+  });
+
   group('the sheet actually builds', () {
     late pw.Font base;
     late pw.Font bold;
@@ -275,6 +331,36 @@ Future<Uint8List> _loadFontBytes() async {
   // fonts actually shipped.
   final data = await rootBundle.load('assets/fonts/Amiri-Regular.ttf');
   return data.buffer.asUint8List();
+}
+
+/// Every value printed in a row, with the direction it was handed.
+List<(String, pw.TextDirection?)> _textsWithDirection(pw.Widget widget) {
+  final found = <(String, pw.TextDirection?)>[];
+  void walk(pw.Widget? node, {bool isValue = false}) {
+    if (node == null) return;
+    if (node is pw.Text) {
+      final span = node.text;
+      if (span is pw.TextSpan && span.text != null && !span.text!.endsWith(': ')) {
+        found.add((span.text!, node.textDirection));
+      }
+      return;
+    }
+    if (node is pw.Padding) return walk(node.child, isValue: isValue);
+    if (node is pw.Row) {
+      for (final child in node.children) {
+        walk(child, isValue: isValue);
+      }
+      return;
+    }
+    if (node is pw.Column) {
+      for (final child in node.children) {
+        walk(child, isValue: isValue);
+      }
+    }
+  }
+
+  walk(widget);
+  return found;
 }
 
 /// Pairs each printed "label: " with the value that follows it, the way a line reads on the paper.

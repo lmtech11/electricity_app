@@ -182,9 +182,10 @@ class ReceiptPdf {
     final phones = phonesFor(zone);
 
     // Every value on the receipt is a name, a number or a figure, so each keeps its own direction
-    // rather than being reordered into the Arabic line.
+    // rather than being reordered into the Arabic line. A name or a month falls back to the page
+    // direction, which is what keeps Arabic from printing mirrored.
     pw.Widget line(String label, String value) =>
-        labelValueRow(label, value, font: baseFont, boldFont: boldFont, ltr: true);
+        labelValueRow(label, value, font: baseFont, boldFont: boldFont);
 
     // A price: the dollars, with the pounds the collector prints underneath.
     pw.Widget rateLine(String label, num usd) => _stackedRow(
@@ -248,22 +249,35 @@ class ReceiptPdf {
   }
 
 
+  /// Whether a value can be laid out left-to-right.
+  ///
+  /// package:pdf does not reorder an Arabic string inside a left-to-right paragraph: it emits the
+  /// characters in logical order with left-to-right advances, which mirrors the word. A name or a
+  /// month printed that way reads backwards. So a value is forced left-to-right only when it holds
+  /// no Arabic, where forcing it is both correct and needed to keep a meter number or a date in
+  /// its natural order.
+  static bool isLatinish(String value) {
+    return !RegExp('[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]')
+        .hasMatch(value);
+  }
+
   /// A label on the right and a value on the left, the collector's `line`.
   ///
-  /// [ltr] marks values that are not Arabic and must keep their own direction inside this RTL
-  /// sheet. It is done with an explicit `pw.TextDirection.ltr` rather than Unicode isolate
-  /// characters, because the `bidi` package used by package:pdf does not implement the isolate
-  /// initiators and would leave stray placeholder glyphs for U+2066/U+2069. It defaults to off so
-  /// an Arabic value falls back to the page direction.
+  /// [ltr] marks values that are not Arabic (phone, meter number, readings) and must keep their own
+  /// direction inside this RTL sheet. It is done with an explicit `pw.TextDirection.ltr` rather than
+  /// Unicode isolate characters, because the `bidi` package used by package:pdf does not implement
+  /// the isolate initiators and would leave stray placeholder glyphs for U+2066/U+2069. It defaults
+  /// to off so an Arabic value falls back to the page direction instead of being mirrored.
   static pw.Widget labelValueRow(
     String label,
     String value, {
     required pw.Font font,
     required pw.Font boldFont,
-    bool ltr = false,
+    bool? ltr,
   }) {
+    final leftToRight = ltr ?? isLatinish(value);
     return pw.Padding(
-      padding: const pw.EdgeInsets.symmetric(vertical: 2),
+      padding: const pw.EdgeInsets.symmetric(vertical: 3),
       child: pw.Row(
         mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
         crossAxisAlignment: pw.CrossAxisAlignment.start,
@@ -273,13 +287,14 @@ class ReceiptPdf {
           pw.Text(
             value,
             style: pw.TextStyle(font: font, fontSize: 10),
-            textDirection: ltr ? pw.TextDirection.ltr : null,
-            textAlign: ltr ? pw.TextAlign.left : null,
+            textDirection: leftToRight ? pw.TextDirection.ltr : null,
+            textAlign: leftToRight ? pw.TextAlign.left : null,
           ),
         ],
       ),
     );
   }
+
 
   /// A label with a figure over its pound equivalent, the collector's `_amountBlock`/`_rateLine`.
   static pw.Widget _stackedRow(
@@ -290,6 +305,9 @@ class ReceiptPdf {
     String lbp, {
     required bool usdFont,
   }) {
+    // The pounds line ends in the Arabic "ل.ل", so it is measured the same way as any other value
+    // and keeps the page direction when it holds Arabic.
+    final poundsLtr = isLatinish(lbp);
     return pw.Padding(
       padding: const pw.EdgeInsets.symmetric(vertical: 3),
       child: pw.Row(
@@ -301,8 +319,12 @@ class ReceiptPdf {
           pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.end,
             children: [
-              pw.Text(usd, style: pw.TextStyle(font: usdFont ? boldFont : font, fontSize: usdFont ? 14 : 10), textDirection: pw.TextDirection.ltr),
-              pw.Text(lbp, style: pw.TextStyle(font: boldFont, fontSize: 9)),
+              pw.Text(usd,
+                  style: pw.TextStyle(font: usdFont ? boldFont : font, fontSize: usdFont ? 14 : 10),
+                  textDirection: isLatinish(usd) ? pw.TextDirection.ltr : null),
+              pw.Text(lbp,
+                  style: pw.TextStyle(font: boldFont, fontSize: 9),
+                  textDirection: poundsLtr ? pw.TextDirection.ltr : null),
             ],
           ),
         ],
