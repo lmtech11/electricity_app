@@ -60,8 +60,32 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return _subscribers.where((s) => s.neighborhoodLetter == sel).toList();
   }
 
+  /// A frozen account (مجمد) is not being read, so it is not part of the reading work at all.
+  ///
+  /// It used to be listed among the unread, which made it look like reading work outstanding that
+  /// could never be finished: a frozen meter is never read, so the card sat in the unread list for
+  /// good. They are collected from, not read, and they now have a section of their own.
+  List<Subscriber> get _frozen {
+    var result = _visible.where((s) => s.isActive == 0).toList();
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty) return result;
+    return result.where((s) {
+      return s.name.toLowerCase().contains(q) ||
+          s.meterNumber.toLowerCase().contains(q) ||
+          s.neighborhood.toLowerCase().contains(q) ||
+          (s.zone ?? '').toLowerCase().contains(q);
+    }).toList();
+  }
+
+  /// The subscribers that are actually up for a reading this month.
+  List<Subscriber> get _readable {
+    final sel = _selectedNeighborhood;
+    final base = (sel == null || sel.isEmpty) ? _subscribers : _subscribers.where((s) => s.neighborhoodLetter == sel);
+    return base.where((s) => s.isActive != 0).toList();
+  }
+
   List<Subscriber> get _filtered {
-    var result = _visible;
+    var result = _readable;
     if (_readFilter != null) {
       result = result.where((s) => _isRead(s) == _readFilter).toList();
     }
@@ -114,9 +138,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         if (_selectedNeighborhood != null && !_letters.contains(_selectedNeighborhood)) {
           _selectedNeighborhood = null;
         }
-        final visible = _visible;
-        _totalCount = visible.length;
-        _readCount = visible.where(_isRead).length;
+        // The progress bar counts reading work only, so a frozen account is left out: it is never
+        // read, and counting it would make the bar permanently short of the end.
+        final readable = _readable;
+        _totalCount = readable.length;
+        _readCount = readable.where(_isRead).length;
         _loading = false;
       });
       if (res.fromCache && res.data.isEmpty) {
@@ -302,10 +328,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _readingsBody() {
-    final visible = _visible;
+    final readable = _readable;
     final filtered = _filtered;
+    final frozen = _frozen;
     final unread = filtered.where((s) => !_isRead(s)).toList();
     final done = filtered.where(_isRead).toList();
+    final nothingToShow = readable.isEmpty && frozen.isEmpty;
     return RefreshIndicator(
       onRefresh: _loadData,
       child: Column(
@@ -315,9 +343,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
           _buildSearchBar(),
           if (_letters.isNotEmpty) _buildFilterRow(),
           Expanded(
-            child: visible.isEmpty
+            child: nothingToShow
                 ? _buildEmpty()
-                : filtered.isEmpty
+                : filtered.isEmpty && frozen.isEmpty
                     ? _buildSearchEmpty()
                     : ListView(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -326,6 +354,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           ...unread.map((s) => _buildSubscriberCard(s)),
                           if (done.isNotEmpty) _sectionHeader('مقروء (${done.length})', Colors.green),
                           ...done.map((s) => _buildSubscriberCard(s)),
+                          // Their own section, so a collector can see at a glance who is not being
+                          // read and go straight to collecting from them.
+                          if (frozen.isNotEmpty) _sectionHeader('مجمد (${frozen.length})', Colors.orange),
+                          ...frozen.map((s) => _buildSubscriberCard(s)),
                         ],
                       ),
           ),
@@ -334,6 +366,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  /// Counts for the reading work. A frozen account is excluded: it is never read, so including it
+  /// would leave "غير مقروء" permanently higher than the number of readings that can actually be
+  /// taken, and the progress bar could never reach the end.
   Widget _buildReadFilterRow() {
     Widget chip(String label, bool? value, int count, Color color) {
       final selected = _readFilter == value;
@@ -355,7 +390,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ));
     }
 
-    final base = _searchQuery.trim().isEmpty ? _visible : _filtered;
+    final base = _searchQuery.trim().isEmpty ? _readable : _filtered;
     final read = base.where(_isRead).length;
     final unread = base.length - read;
     return Padding(
@@ -450,7 +485,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Padding(
             padding: const EdgeInsets.only(left: 4),
             child: ChoiceChip(
-              label: Text('الكل (${_subscribers.length})'),
+              label: Text('الكل (${_readable.length})'),
               selected: _selectedNeighborhood == null,
               onSelected: (_) => setState(() => _selectedNeighborhood = null),
             ),

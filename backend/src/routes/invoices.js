@@ -145,7 +145,7 @@ router.get('/', auth, (req, res) => {
     const invoices = db.all(`SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.neighborhood, s.phone as subscriber_phone, s.is_active, s.installation_value, s.installation_paid, u.name as collector_name, r.month, r.year, r.old_reading, r.new_reading, r.consumption, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount${from}${where} ORDER BY i.id DESC`, params);
     attachRatesToAll(db, invoices);
 
-    if (req.query.debtors === 'true' || req.query.debtors === '1') {
+    if (req.query.debtors === 'true' || req.query.debtors === '1' || req.query.frozen === 'true' || req.query.frozen === '1') {
       const hoods = (neighborhood || '').split(',').map(h => h.trim()).filter(Boolean);
       const hoodWhere = hoods.length > 0 ? (() => {
         const col = "substr(coalesce(s.neighborhood, s.meter_number, ''), 1, instr(coalesce(s.neighborhood, s.meter_number, ''), '/') - 1)";
@@ -177,6 +177,8 @@ router.get('/', auth, (req, res) => {
           status: 'debt',
           month: month ? parseInt(month, 10) : null,
           year: year ? parseInt(year, 10) : null,
+          // The collector app has a tab of its own for مجمد accounts. These rows are the frozen
+          // ones, so the flag is what lets that tab show them separately from the plain debtors.
           is_frozen: 1,
           is_debt_only: 1,
           debt_total: debtTotal,
@@ -419,6 +421,132 @@ router.post('/issue-batch', auth, (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+/**
+ * Deletes an invoice and raises a fresh one from the same reading.
+ *
+ * The office raises an invoice once and then cannot change it, so a bill made against a wrong
+ * price, or against a reading that should never have been billed at all, can only be dealt with by
+ * deleting the row by hand. This does both halves in one step: the old invoice goes, and a new one
+ * is priced from the reading as it stands today, which is the whole point of asking for it again.
+ *
+ * Safety rules, because an invoice is money:
+ *
+ * - Admin only. A collector can neither read nor delete an invoice outside their own work, so this
+ *   stays on the admin side with the rest of the billing actions.
+ * - Refused once any money has been taken against it. Deleting a paid invoice would erase the
+ *   receipt and break the office's own income figures, which are built from receipt_payments. The
+ *   money stays either way, but the bill would stop matching it.
+ * - The reading is never touched. Regenerating prices the same reading; only the bill is replaced.
+ * - Discounts already attached to the invoice are kept and moved onto the new one, so a discount
+ *   the office granted is not quietly lost by reissuing the bill. Any discount that does not fit
+ *   the new total is capped, never applied past what is owed.
+ * - The old invoice is retired rather than deleted outright, the same way a special invoice retires
+ *   a normal one. Its row stays as the record of what was billed before, but superseded_by keeps it
+ *   out of the reports and away from collectors, so nothing is counted twice.
+ */
+router.post('/:id/regenerate', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const id = req.params.id;
+
+    const invoice = db.get(
+      `SELECT i.*, r.month, r.year, r.consumption, r.old_reading, r.new_reading,
+              s.zone AS sub_zone, s.ampere AS sub_ampere
+       FROM invoices i
+       LEFT JOIN readings r ON i.reading_id = r.id
+       LEFT JOIN subscribers s ON i.subscriber_id = s.id
+       WHERE i.id = ?`, [id]);
+    if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+
+    if (invoice.superseded_by != null) {
+      return res.status(400).json({ error: 'هذه الفاتورة مستبدلة بفاتورة أخرى' });
+    }
+    if (toNum(invoice.paid) > 0) {
+      return res.status(400).json({ error: 'لا يمكن إعادة إصدار فاتورة عليها دفعة مسجلة' });
+    }
+    if (!invoice.reading_id) {
+      return res.status(400).json({ error: 'الفاتورة الخاصة لا تحتوي على قراءة، لا يمكن إعادة إصدارها' });
+    }
+
+    const month = invoice.month, year = invoice.year;
+    const subscriberId = invoice.subscriber_id;
+
+    // Anything already collected against this period must not be left orphaned: if the office
+    // settled the period by hand, the debt row it created goes with the old invoice.
+    db.run(
+      `UPDATE debts SET settled = 1
+       WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0`,
+      [subscriberId, month, year]);
+
+    // Retire the old row so the reports and the collectors' list both skip it. superseded_by is set
+    // to the new invoice's id below, once that id is known.
+    const reading = db.get('SELECT * FROM readings WHERE id = ?', [invoice.reading_id]);
+
+    // Price the reading as it stands today, using the same tier search the batch generator uses, so
+    // a regenerated bill is not quietly priced by a different rule than an original one.
+    const rating = ampereLabel(invoice.sub_ampere);
+    const pricing = findPricing(db, pricingZoneName(invoice.sub_zone), rating);
+
+    let amountDue = 0;
+    const consumption = toNum(reading?.consumption);
+    if (pricing) {
+      if (pricing.kwh_rate > 0 && pricing.monthly_rate > 0)
+        amountDue = pricing.monthly_rate + (consumption * pricing.kwh_rate);
+      else if (pricing.kwh_rate > 0)
+        amountDue = consumption * pricing.kwh_rate;
+      else
+        amountDue = pricing.monthly_rate;
+    } else {
+      amountDue = toNum(reading?.amount_due);
+    }
+    amountDue = Math.round(amountDue * 100) / 100;
+
+    // Discounts the office granted for this period, whether they were already attached to the old
+    // invoice or were still waiting to be applied.
+    const discounts = db.all(
+      `SELECT * FROM discounts
+       WHERE subscriber_id = ? AND month = ? AND year = ?
+         AND (invoice_id IS NULL OR invoice_id = 0 OR invoice_id = ?)`,
+      [subscriberId, month, year, id]);
+    let discountTotal = discounts.reduce((s, d) => s + toNum(d.amount), 0);
+    // A discount can no longer be bigger than the bill it is applied to. Capping it keeps the
+    // invoice arithmetic honest instead of writing a negative total.
+    const capped = Math.min(discountTotal, amountDue);
+    const finalAmount = Math.round(Math.max(0, amountDue - capped) * 100) / 100;
+
+    const nextNum = db.get(
+      `SELECT COALESCE(MAX(i.invoice_number), 0) + 1 as next
+       FROM invoices i JOIN subscribers s ON i.subscriber_id = s.id
+       WHERE s.zone = ?`, [invoice.sub_zone]);
+    const invoiceNumber = nextNum?.next || 1;
+
+    const newId = db.insert(
+      `INSERT INTO invoices (reading_id, subscriber_id, total, paid, remaining, status, invoice_number, issued, original_amount)
+       VALUES (?, ?, ?, 0, ?, 'debt', ?, ?, ?)`,
+      [invoice.reading_id, subscriberId, finalAmount, finalAmount, invoiceNumber,
+        toNum(invoice.issued), amountDue]);
+
+    for (const d of discounts) {
+      db.run('UPDATE discounts SET invoice_id = ? WHERE id = ?', [newId, d.id]);
+    }
+
+    db.run('UPDATE invoices SET superseded_by = ? WHERE id = ?', [newId, id]);
+
+    res.json({
+      success: true,
+      old_invoice_id: id,
+      invoice_id: newId,
+      invoice_number: invoiceNumber,
+      original_amount: amountDue,
+      discount: capped,
+      discount_capped: discountTotal > capped ? discountTotal - capped : 0,
+      total: finalAmount,
+      remaining: finalAmount,
+      status: 'debt',
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 router.post('/:id/mark-printed', auth, (req, res) => {
   try {
     const db = getDb();
@@ -525,6 +653,125 @@ router.post('/:id/close', auth, adminOnly, (req, res) => {
       remaining: newRemaining,
       status,
       collector_id: officeId,
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+/**
+ * Undoes a mistaken close, putting the invoice back to unpaid.
+ *
+ * Closing books money, so undoing it has to take the money back out just as carefully as closing put
+ * it in: the office receipt is removed, the invoice returns to unpaid, and the period's debt is
+ * reopened. The collector balance is derived from the receipt ledger rather than stored, so removing
+ * the receipt corrects the balance by itself.
+ *
+ * Two cases are refused rather than guessed at. A receipt a collector took is real money held by a
+ * person, not a bookkeeping entry, so this will not touch it. And a receipt the office has already
+ * handed over in a تسوية cannot be pulled back, so if the reversal would push the office balance
+ * negative the admin is told the numbers instead of being allowed to bury the difference.
+ */
+router.post('/:id/unclose', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const id = req.params.id;
+
+    const invoice = db.get(
+      `SELECT i.*, r.month, r.year
+       FROM invoices i LEFT JOIN readings r ON i.reading_id = r.id WHERE i.id = ?`, [id]);
+    if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    if (invoice.superseded_by != null) {
+      return res.status(400).json({ error: 'هذه الفاتورة مستبدلة بفاتورة أخرى' });
+    }
+
+    const paid = toNum(invoice.paid);
+    const status = invoice.status;
+    if (paid <= 0 && status !== 'paid' && status !== 'partial') {
+      return res.status(400).json({ error: 'الفاتورة غير مغلقة، لا يوجد ما يُرجَع' });
+    }
+
+    // Why it was closed by mistake is the only thing that will still explain this later, so it is
+    // required rather than optional.
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) return res.status(400).json({ error: 'سبب الإرجاع مطلوب' });
+
+    const officeId = getOfficeId(db);
+    const foreign = db.get(
+      `SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount
+       FROM receipt_payments WHERE invoice_id = ? AND (collector_id IS NULL OR collector_id <> ?)`,
+      [id, officeId]);
+    if (toNum(foreign?.count) > 0) {
+      return res.status(400).json({
+        error: 'توجد سندات على هذه الفاتورة باسم جابي، لا يمكن الإرجاع من الإدارة',
+      });
+    }
+
+    const officeReceipts = db.get(
+      `SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount
+       FROM receipt_payments WHERE invoice_id = ? AND collector_id = ?`, [id, officeId]);
+    const removed = Math.round(toNum(officeReceipts?.amount) * 100) / 100;
+
+    // What the office balance would become once this receipt is out of the ledger.
+    const opening = toNum(db.get(
+      'SELECT COALESCE(opening_balance, 0) as bal FROM collector_balances WHERE collector_id = ?',
+      [officeId])?.bal);
+    const collected = toNum(db.get(
+      'SELECT COALESCE(SUM(amount), 0) as sum FROM receipt_payments WHERE collector_id = ?',
+      [officeId])?.sum);
+    const received = toNum(db.get(
+      'SELECT COALESCE(SUM(amount), 0) as sum FROM collector_settlements WHERE collector_id = ?',
+      [officeId])?.sum);
+    const balance = Math.round((opening + collected - received) * 100) / 100;
+    const projected = Math.round((balance - removed) * 100) / 100;
+
+    if (projected < -0.005) {
+      return res.status(400).json({
+        error: 'حساب المكتب بعد الإرجاع يصبح بالسالب، أي أن المبلغ تم تسليمه فعلياً',
+        office_balance: balance,
+        removed,
+        projected_balance: projected,
+      });
+    }
+
+    if (removed > 0) {
+      db.run('DELETE FROM receipt_payments WHERE invoice_id = ? AND collector_id = ?', [id, officeId]);
+    }
+
+    const total = toNum(invoice.total);
+    db.run("UPDATE invoices SET paid = 0, remaining = ?, status = 'debt' WHERE id = ?", [total, id]);
+
+    const m = invoice.month, y = invoice.year;
+    if (m != null && y != null) {
+      // The exact inverse of what closing did, which settles every debt row for the period. The
+      // amounts are left alone on purpose: closing never set them, and a debt figure the office was
+      // chasing before the mistake is not this route's to overwrite. A row is only created when the
+      // period has none at all, otherwise the reopened invoice could never be chased.
+      db.run(
+        'UPDATE debts SET settled = 0 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
+        [invoice.subscriber_id, m, y]);
+      // sql.js returns the database from run(), so the row count has to be asked for separately.
+      const rowsForPeriod = typeof db.getRowsModified === 'function'
+        ? db.getRowsModified()
+        : db.get('SELECT COUNT(*) as c FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
+          [invoice.subscriber_id, m, y]).c;
+      if (toNum(rowsForPeriod) === 0) {
+        db.insert('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
+          [invoice.subscriber_id, total, m, y]);
+      }
+    }
+
+    console.log(`invoice ${id} unclosed by user ${req.user?.id}: removed ${removed} from office ${officeId}, reason: ${reason}`);
+
+    res.json({
+      success: true,
+      invoice_id: id,
+      removed,
+      receipts_deleted: toNum(officeReceipts?.count),
+      total,
+      paid: 0,
+      remaining: total,
+      status: 'debt',
+      office_balance: projected,
+      reason,
     });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

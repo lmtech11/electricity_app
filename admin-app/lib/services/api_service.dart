@@ -289,6 +289,26 @@ class ApiService {
   static Future<Map<String, dynamic>> deleteDiscount(int discountId) async =>
       await _delete(ApiConfig.discountUrl(discountId));
 
+  /// Throws an invoice away and raises a fresh one from the same reading.
+  ///
+  /// The invoice is priced again from the reading as it stands today, which is the point of asking
+  /// for it: a bill raised against a rate that has since changed, or a period that should have been
+  /// billed differently, comes out at the correct figure. Refused once any money has been taken
+  /// against the invoice, so it cannot be used to erase a receipt.
+  static Future<Map<String, dynamic>> regenerateInvoice(int invoiceId) async {
+    return await _post('${ApiConfig.invoicesUrl}/$invoiceId/regenerate');
+  }
+
+  /// Puts an invoice back to unpaid after it was closed by mistake.
+  ///
+  /// Closing books money against the office account, so this takes it back out again: the receipt is
+  /// removed, the invoice returns to unpaid and the period's debt is reopened. [reason] is required,
+  /// since it is the only thing left explaining the reversal later. Refused when a collector took a
+  /// receipt on the invoice, or when the office has already handed the money over in a تسوية.
+  static Future<Map<String, dynamic>> uncloseInvoice(int invoiceId, String reason) async {
+    return await _post('${ApiConfig.invoicesUrl}/$invoiceId/unclose', body: {'reason': reason});
+  }
+
   static Future<List<dynamic>> getPricing(String zone) async =>
       await _get(ApiConfig.pricingUrl(zone));
 

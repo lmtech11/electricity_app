@@ -71,7 +71,9 @@ class ReceiptPdf {
       'العداد الحالي',
       'العداد السابق',
       'الكيلوات المستهلكة',
-      if (discount > 0) ...['المجموع', 'الخصم', 'المجموع بعد الخصم'] else 'المجموع',
+      // The office says الحسم on the bill; the collector's sheet still says الخصم. The wording was
+      // changed on request, so this receipt no longer matches the field one word for word.
+      if (discount > 0) ...['المجموع', 'الحسم', 'المجموع بعد الحسم'] else 'المجموع',
       if (debtTotal > 0.005) 'الديون',
       if (installValue > 0.005) 'التركيب',
       if (combinedDue > 0.005) 'الإجمالي',
@@ -227,8 +229,8 @@ class ReceiptPdf {
       _divider(thickness: 2),
       if (discount > 0) ...[
         amountBlock('المجموع', total + discount),
-        line('الخصم', '-${money(discount)}'),
-        amountBlock('المجموع بعد الخصم', total),
+        line('الحسم', '-${money(discount)}'),
+        amountBlock('المجموع بعد الحسم', total),
       ] else
         amountBlock('المجموع', total),
       if (debtTotal > 0.005) amountBlock('الديون', debtTotal),

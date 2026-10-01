@@ -520,6 +520,7 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
                 ),
               ),
             _statusBadge(status),
+            _invoiceMenu(inv, isPaid: isPaid),
           ]),
           const SizedBox(height: 6),
           _infoRow('الجابي', inv['collector_name'] ?? ''),
@@ -540,6 +541,157 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         ]),
       ),
     );
+  }
+
+  /// The two corrections that undo a mistake, kept behind one menu because neither is done to a normal
+  /// invoice: an unpaid one can be reissued against today's rates, a closed one returned to unpaid.
+  /// Which is offered follows the invoice's state, so the office is never shown an action the server
+  /// refuses.
+  Widget _invoiceMenu(dynamic inv, {required bool isPaid}) {
+    return PopupMenuButton<String>(
+      icon: const Icon(Icons.more_vert, size: 18),
+      tooltip: 'خيارات أخرى',
+      onSelected: (value) {
+        if (value == 'regenerate') _showRegenerateDialog(inv);
+        if (value == 'unclose') _showUncloseDialog(inv);
+      },
+      itemBuilder: (context) => [
+        if (!isPaid)
+          const PopupMenuItem(
+            value: 'regenerate',
+            child: Row(children: [
+              Icon(Icons.autorenew, size: 18, color: Color(0xFF0D47A1)),
+              SizedBox(width: 8),
+              Text('حذف الفاتورة وإعادة توليدها', style: TextStyle(fontSize: 12)),
+            ]),
+          ),
+        if (isPaid)
+          const PopupMenuItem(
+            value: 'unclose',
+            child: Row(children: [
+              Icon(Icons.undo, size: 18, color: Colors.red),
+              SizedBox(width: 8),
+              Text('إرجاع الفاتورة غير مدفوعة', style: TextStyle(fontSize: 12)),
+            ]),
+          ),
+      ],
+    );
+  }
+
+  /// A close books money, so returning the invoice takes the money back out of the office account and
+  /// reopens the period's debt. It asks for the reason, since that is the only record left of why a
+  /// receipt that had been issued was withdrawn.
+  Future<void> _showUncloseDialog(dynamic inv) async {
+    final total = _toDouble(inv['total']);
+    final paid = _toDouble(inv['paid']);
+    final controller = TextEditingController();
+    String? error;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          title: const Text('إرجاع الفاتورة غير مدفوعة', style: TextStyle(fontSize: 16)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('سيتم إرجاع الفاتورة رقم ${inv['invoice_number'] ?? ''} بقيمة \$${total.toStringAsFixed(2)} '
+                  'إلى غير مدفوعة، وسحب المبلغ المدفوع \$${paid.toStringAsFixed(2)} من حساب المكتب.'),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                decoration: InputDecoration(
+                  labelText: 'سبب الإرجاع',
+                  border: const OutlineInputBorder(),
+                  errorText: error,
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(
+              onPressed: () {
+                if (controller.text.trim().isEmpty) {
+                  setState(() => error = 'سبب الإرجاع مطلوب');
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+              child: const Text('إرجاع الفاتورة'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final reason = controller.text.trim();
+    controller.dispose();
+    if (confirmed != true || reason.isEmpty) return;
+
+    try {
+      final res = await ApiService.uncloseInvoice(_toInt(inv['id']), reason);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('تم إرجاع الفاتورة، وسُحب \$${_toDouble(res['removed']).toStringAsFixed(2)} من حساب المكتب'),
+          backgroundColor: Colors.green,
+        ));
+      }
+      _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('تعذر إرجاع الفاتورة: $e'), backgroundColor: Colors.red));
+      }
+    }
+  }
+
+  Future<void> _showRegenerateDialog(dynamic inv) async {
+    final total = _toDouble(inv['total']);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف الفاتورة وإعادة توليدها', style: TextStyle(fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('سيتم حذف الفاتورة رقم ${inv['invoice_number'] ?? ''} بقيمة \$${total.toStringAsFixed(2)} '
+                'وتوليد فاتورة جديدة من نفس القراءة بالسعر الحالي.'),
+            const SizedBox(height: 12),
+            const Text('لا يمكن التراجع عن هذه العملية.', style: TextStyle(color: Colors.red, fontSize: 12)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+            child: const Text('حذف وإعادة توليد'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      final res = await ApiService.regenerateInvoice(_toInt(inv['id']));
+      final newTotal = _toDouble(res['total']);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('تم حذف الفاتورة وتوليد فاتورة رقم ${res['invoice_number']} بقيمة \$${newTotal.toStringAsFixed(2)}'),
+          backgroundColor: Colors.green,
+        ));
+      }
+      _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('تعذرت إعادة التوليد: $e'), backgroundColor: Colors.red));
+      }
+    }
   }
 
   Widget _infoRow(String label, String value, {Color? valueColor}) {

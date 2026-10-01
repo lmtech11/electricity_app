@@ -358,11 +358,14 @@ class ApiService {
     throw ApiException(res.statusCode, _extractError(res.body));
   });
 
-  static Future<Map<String, dynamic>> getInvoices({required String zone, required int month, required int year, String? neighborhood, String? status, bool? debtors}) async {
+  static Future<Map<String, dynamic>> getInvoices({required String zone, required int month, required int year, String? neighborhood, String? status, bool? debtors, bool? frozen}) async {
     var url = '${ApiConfig.invoicesUrl}?zone=${Uri.encodeComponent(zone)}&month=$month&year=$year';
     if (neighborhood != null && neighborhood.isNotEmpty) url += '&neighborhood=${Uri.encodeComponent(neighborhood)}';
     if (status != null) url += '&status=$status';
     if (debtors != null && debtors) url += '&debtors=true';
+    // The frozen list is the same set of accounts; the flag is what tells the server the caller
+    // wants the مجمد section, so the two tabs cannot drift apart.
+    if (frozen != null && frozen) url += '&frozen=true';
     print('GET: $url');
     final res = await http.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {

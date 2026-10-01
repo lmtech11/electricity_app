@@ -51,6 +51,11 @@ class CollectionViewState extends State<CollectionView> {
 
   bool get _inDebtorsTab => _statusFilter == 'debtors';
 
+  /// A frozen account (مجمد) has no monthly bill of its own, so it never shows up under مدفوعة or
+  /// غير مدفوعة. It only ever appears in the dedicated مجمد tab, which is what makes that tab the
+  /// one place a collector can find every frozen account they are owed money from.
+  bool get _inFrozenTab => _statusFilter == 'frozen';
+
   Future<void> load() async {
     if (!mounted) return;
     setState(() { _loading = true; _error = null; _invoices = []; _summary = null; });
@@ -60,8 +65,9 @@ class CollectionViewState extends State<CollectionView> {
         month: _month,
         year: _year,
         neighborhood: widget.neighborhood.isNotEmpty ? widget.neighborhood : null,
-        status: _inDebtorsTab ? null : _statusFilter,
-        debtors: _inDebtorsTab ? true : null,
+        status: (_inDebtorsTab || _inFrozenTab) ? null : _statusFilter,
+        debtors: (_inDebtorsTab || _inFrozenTab) ? true : null,
+        frozen: _inFrozenTab ? true : null,
       );
       if (!mounted) return;
       setState(() {
@@ -130,7 +136,9 @@ class CollectionViewState extends State<CollectionView> {
         Expanded(child: _filteredInvoices.isEmpty
             ? (_invoices.isEmpty
                 ? Center(child: _inDebtorsTab
-                    ? const Text('لا توجد ديون على المشتركين المجمدين', style: TextStyle(color: Colors.grey))
+                    ? Text(_inFrozenTab
+                        ? 'لا توجد ديون على المشتركين المجمدين'
+                        : 'لا توجد ديون على المشتركين', style: TextStyle(color: Colors.grey))
                     : const Column(mainAxisAlignment: MainAxisAlignment.center, children: [
                         Text('لا توجد فواتير لهذا الشهر في حيّك', style: TextStyle(color: Colors.grey)),
                         SizedBox(height: 8),
@@ -220,9 +228,9 @@ class CollectionViewState extends State<CollectionView> {
     if (_inDebtorsTab) {
       final totalDebt = _invoices.fold<double>(0, (sum, i) => sum + ((i['debt_total'] as num?)?.toDouble() ?? 0));
       return Row(children: [
-        Expanded(child: _summaryCard('عدد المجمدين', Colors.red, _invoices.length)),
+        Expanded(child: _summaryCard(_inFrozenTab ? 'عدد المجمدين' : 'عدد المدينين', Colors.red, _invoices.length)),
         const SizedBox(width: 6),
-        Expanded(child: _summaryCard('إجمالي الديون', Colors.red, totalDebt.toInt())),
+        Expanded(child: _summaryCard('إجمالي الديون', Colors.red, totalDebt)),
       ]);
     }
     return Row(children: [
@@ -234,7 +242,7 @@ class CollectionViewState extends State<CollectionView> {
     ]);
   }
 
-  Widget _summaryCard(String title, Color color, int count) {
+  Widget _summaryCard(String title, Color color, num count) {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(8), border: Border.all(color: color.withOpacity(0.4))),
@@ -252,6 +260,10 @@ class CollectionViewState extends State<CollectionView> {
       ('مدفوعة', 'paid'),
       ('جزئية', 'partial'),
       ('غير مدفوعة', 'debt'),
+      // مجمد has a tab of its own rather than being folded into الديون. A collector chasing a
+      // frozen account does not care what the month's bill was, only what is owed and that the
+      // meter is not producing, and mixing the two lists made both harder to read.
+      ('مجمد', 'frozen'),
       ('الديون', 'debtors'),
     ];
     return Wrap(
@@ -259,8 +271,9 @@ class CollectionViewState extends State<CollectionView> {
       runSpacing: 4,
       children: tabs.map((t) {
         final selected = _statusFilter == t.$2;
+        final isFrozen = t.$2 == 'frozen';
         final isDebtors = t.$2 == 'debtors';
-        final base = isDebtors ? Colors.red : const Color(0xFF0D47A1);
+        final base = isFrozen ? Colors.orange : (isDebtors ? Colors.red : const Color(0xFF0D47A1));
         return GestureDetector(
           onTap: () { setState(() => _statusFilter = t.$2); load(); },
           child: Container(
@@ -281,7 +294,7 @@ class CollectionViewState extends State<CollectionView> {
 
   Widget _buildInvoiceCard(dynamic inv) {
     final isDebtOnly = inv['is_debt_only'] != null && inv['is_debt_only'] == 1;
-    if (isDebtOnly) return _buildDebtCard(inv);
+    if (isDebtOnly) return _buildDebtCard(inv, frozen: _inFrozenTab);
     final status = (inv['status'] ?? '').toString();
     final total = (inv['total'] as num?)?.toDouble() ?? 0;
     final paid = (inv['paid'] as num?)?.toDouble() ?? 0;
@@ -322,11 +335,12 @@ class CollectionViewState extends State<CollectionView> {
     );
   }
 
-  Widget _buildDebtCard(dynamic inv) {
+  Widget _buildDebtCard(dynamic inv, {bool frozen = false}) {
     final total = (inv['debt_total'] as num?)?.toDouble() ?? (inv['total'] as num?)?.toDouble() ?? 0;
+    final badgeColor = frozen ? Colors.orange : Colors.red;
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8), side: const BorderSide(color: Colors.red, width: 1)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8), side: BorderSide(color: badgeColor, width: 1)),
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -334,15 +348,16 @@ class CollectionViewState extends State<CollectionView> {
             Expanded(child: Text(inv['subscriber_name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(color: Colors.red.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
-              child: const Text('مجمد', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.red)),
+              decoration: BoxDecoration(color: badgeColor.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
+              child: Text(frozen ? 'مجمد' : 'مدين',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: badgeColor)),
             ),
           ]),
           const SizedBox(height: 2),
           Text('عداد: ${inv['meter_number'] ?? ''}', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
           const Divider(height: 12),
           Row(children: [
-            Expanded(child: _amountCol('الدين', total, Colors.red)),
+            Expanded(child: _amountCol('الدين', total, badgeColor)),
             const Expanded(child: SizedBox()),
             const Expanded(child: SizedBox()),
           ]),
@@ -352,8 +367,8 @@ class CollectionViewState extends State<CollectionView> {
             child: ElevatedButton.icon(
               onPressed: () => _openCollect(inv),
               icon: const Icon(Icons.monetization_on, size: 18),
-              label: const Text('جباية / تسوية الدين'),
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+              label: Text(frozen ? 'جباية الدين' : 'جباية / تسوية الدين'),
+              style: ElevatedButton.styleFrom(backgroundColor: badgeColor, foregroundColor: Colors.white),
             ),
           ),
         ]),
@@ -364,7 +379,7 @@ class CollectionViewState extends State<CollectionView> {
   Widget _amountCol(String label, double amount, Color color) {
     return Column(children: [
       Text(label, style: TextStyle(fontSize: 10, color: Colors.grey[600])),
-      Text('\$${amount.toStringAsFixed(0)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
+      Text('\$${amount.toStringAsFixed(2)}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color)),
     ]);
   }
 

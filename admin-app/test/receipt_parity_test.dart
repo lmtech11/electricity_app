@@ -36,15 +36,18 @@ void main() {
       expect(ReceiptPdf.receiptLabels(), _collectorLabels);
     });
 
-    test('a discounted invoice shows the three discount lines the collector shows', () {
+    test('a discounted invoice shows the three discount lines, in the office wording', () {
       final labels = ReceiptPdf.receiptLabels(discount: 10);
-      expect(labels, contains('الخصم'));
-      expect(labels, contains('المجموع بعد الخصم'));
+      // The office calls it الحسم, the collector still calls it الخصم. The office wording was
+      // changed on request, so the two sheets differ on this word by design; everything else about
+      // the discount lines is unchanged.
+      expect(labels, contains('الحسم'));
+      expect(labels, contains('المجموع بعد الحسم'));
       // The collector prints the total, then the discount, then the total after it, in that order,
       // in place of the single total line.
       final first = labels.indexOf('المجموع');
-      expect(labels[first + 1], 'الخصم');
-      expect(labels[first + 2], 'المجموع بعد الخصم');
+      expect(labels[first + 1], 'الحسم');
+      expect(labels[first + 2], 'المجموع بعد الحسم');
       expect(labels.length, _collectorLabels.length + 2);
     });
 
