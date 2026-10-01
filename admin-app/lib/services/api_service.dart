@@ -309,6 +309,17 @@ class ApiService {
     return await _post('${ApiConfig.invoicesUrl}/$invoiceId/unclose', body: {'reason': reason});
   }
 
+  /// Removes an invoice that should never have existed, with no replacement.
+  ///
+  /// The correction of last resort, for a special invoice typed against the wrong subscriber or a
+  /// bill raised on a reading entered in error — neither of which regenerateInvoice can fix,
+  /// because there is no reading to re-price. Discounts granted on the invoice are released, not
+  /// deleted, so reissuing picks the same allowance up again. Refused once any money is on the
+  /// invoice: return it to unpaid first.
+  static Future<Map<String, dynamic>> deleteInvoice(int invoiceId) async {
+    return await _delete('${ApiConfig.invoicesUrl}/$invoiceId');
+  }
+
   static Future<List<dynamic>> getPricing(String zone) async =>
       await _get(ApiConfig.pricingUrl(zone));
 

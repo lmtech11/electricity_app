@@ -59,8 +59,13 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
 
     // Receipts this account closed, in the selected month. Keyed on the collection ledger rather
     // than on readings.collector_id, so money is credited to whoever actually took it.
+    //
+    // The paid_at arm is what catches a receipt with no reading behind it, i.e. a debt settlement.
+    // Both of its parameters must be bound as text: strftime returns text, and SQLite never equates
+    // an INTEGER to a TEXT, so binding the year as a number made that arm silently match nothing and
+    // debt collections were missing from the account page.
     const receipts = db.all(
-      `SELECT rp.id, rp.amount, rp.source, rp.note, rp.paid_at,
+      `SELECT rp.id, rp.amount, rp.source, rp.note, rp.paid_at, rp.subscriber_id,
               s.name as subscriber_name, s.meter_number, r.month, r.year, r.date as reading_date,
               i.invoice_number, i.total as amount_due, i.paid as amount_paid, i.status
        FROM receipt_payments rp
@@ -70,7 +75,7 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
        WHERE rp.collector_id = ?
          AND ((r.month = ? AND r.year = ?) OR (strftime('%m', rp.paid_at) = ? AND strftime('%Y', rp.paid_at) = ?))
        ORDER BY rp.paid_at DESC, rp.id DESC`,
-      [id, queryMonth, queryYear, String(queryMonth).padStart(2, '0'), queryYear]
+      [id, queryMonth, queryYear, String(queryMonth).padStart(2, '0'), String(queryYear)]
     );
 
     const monthCollected = receipts.reduce((sum, r) => sum + toNum(r.amount), 0);
@@ -105,6 +110,30 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
     const receivedTotal = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as total FROM collector_settlements WHERE collector_id = ?', [id]).total);
     const balance = openingBalance + collectedTotal - receivedTotal;
 
+    // The account list the two collector screens show under "المشتركون الذين جبى منهم هذا الشهر".
+    // Both screens read a `subscribers` key that was never returned, so the section was always
+    // empty. It is built from the same receipts the balance is built from, one row per account,
+    // so the list and the money can never disagree.
+    const bySubscriber = new Map();
+    for (const r of receipts) {
+      const key = r.subscriber_id ?? r.subscriber_name;
+      const prior = bySubscriber.get(key);
+      if (prior) {
+        prior.amount_paid += toNum(r.amount);
+        continue;
+      }
+      bySubscriber.set(key, {
+        id: r.subscriber_id,
+        name: r.subscriber_name,
+        meter_number: r.meter_number,
+        amount_due: toNum(r.amount_due),
+        amount_paid: toNum(r.amount),
+        status: r.status,
+        reading_date: r.reading_date,
+      });
+    }
+    const subscribers = [...bySubscriber.values()];
+
     res.json({
       collector,
       subscriberCount: zoneCount,
@@ -112,7 +141,7 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
       monthTotal: monthInvoices.total, monthCollected,
       monthRemaining: monthInvoices.total - monthCollected, debtTotal,
       openingBalance, collectedTotal, receivedTotal, balance,
-      receipts
+      receipts, subscribers
     });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });

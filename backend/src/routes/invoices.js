@@ -777,6 +777,67 @@ router.post('/:id/unclose', auth, adminOnly, (req, res) => {
 });
 
 /**
+ * Removes a wrong invoice outright.
+ *
+ * This is the correction of last resort for an invoice that should never have existed: a special
+ * invoice typed for the wrong subscriber, or a bill raised on a reading that was entered in error.
+ * Regenerate cannot cover those cases because it needs a reading to re-price, and a special invoice
+ * has none.
+ *
+ * It is deliberately the strictest route here. Money is the one thing it will not undo:
+ *   - an invoice with any money on it, or any receipt in the ledger, is refused. That includes
+ *     receipts taken by a collector, not just the office's, because deleting the invoice would leave
+ *     the cash with nobody and the collector's balance permanently wrong.
+ *   - a retired invoice is refused; it is already out of every report, and deleting it would erase
+ *     the record of what was originally billed.
+ * Discounts granted against the invoice are released rather than deleted, so reissuing picks them
+ * back up instead of silently granting the customer a second discount.
+ */
+router.delete('/:id', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const id = req.params.id;
+
+    const invoice = db.get(
+      `SELECT i.*, r.month, r.year
+       FROM invoices i LEFT JOIN readings r ON i.reading_id = r.id
+       WHERE i.id = ?`, [id]);
+    if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
+    if (invoice.superseded_by != null) {
+      return res.status(400).json({ error: 'هذه الفاتورة مستبدلة بفاتورة أخرى' });
+    }
+
+    const receipts = db.get(
+      'SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount FROM receipt_payments WHERE invoice_id = ?',
+      [id]);
+    if (toNum(receipts?.count) > 0 || toNum(invoice.paid) > 0) {
+      return res.status(400).json({
+        error: 'توجد مبالغ مسددة على هذه الفاتورة، أرجعها غير مدفوعة أولاً ثم احذفها',
+        paid: toNum(invoice.paid),
+        receipts: toNum(receipts?.count),
+      });
+    }
+
+    // Release the discounts instead of removing them, so a reissue reuses the same allowance.
+    const released = db.get('SELECT COUNT(*) as count FROM discounts WHERE invoice_id = ?', [id]);
+    db.run('UPDATE discounts SET invoice_id = NULL WHERE invoice_id = ?', [id]);
+
+    db.run('DELETE FROM invoices WHERE id = ?', [id]);
+
+    console.log(`invoice ${id} deleted by user ${req.user?.id} (${invoice.invoice_number}, ${toNum(invoice.total)}, special=${invoice.is_special || 0})`);
+
+    res.json({
+      success: true,
+      invoice_id: Number(id),
+      invoice_number: invoice.invoice_number,
+      total: toNum(invoice.total),
+      was_special: toNum(invoice.is_special) === 1,
+      discounts_released: toNum(released?.count),
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+/**
  * "فواتير خاصة": a one-off invoice that deliberately ignores the pricing table.
  *
  * The admin picks a subscriber, types the meter reading, then sets the monthly subscription and

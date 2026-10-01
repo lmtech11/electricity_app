@@ -130,6 +130,7 @@ async function initDatabase() {
       subscriber_id INTEGER REFERENCES subscribers(id),
       amount REAL NOT NULL,
       settled_at TEXT DEFAULT (datetime('now','+3 hours')),
+      collector_id INTEGER REFERENCES users(id),
       created_at TEXT DEFAULT (datetime('now','localtime'))
     );
     CREATE TABLE IF NOT EXISTS collector_balances (
@@ -221,6 +222,9 @@ async function initDatabase() {
   try { dbModule.run('ALTER TABLE debts ADD COLUMN original_year INTEGER'); } catch(e) {}
   try { dbModule.run('ALTER TABLE debts ADD COLUMN parent_debt_id INTEGER REFERENCES debts(id)'); } catch(e) {}
   try { dbModule.run("ALTER TABLE debts ADD COLUMN note TEXT DEFAULT ''"); } catch(e) {}
+  // Who took the money. A settlement used to be an anonymous row, so cash a collector took against
+  // a debt could never be credited to that collector's balance or appear in their receipt log.
+  try { dbModule.run('ALTER TABLE debt_settlements ADD COLUMN collector_id INTEGER REFERENCES users(id)'); } catch(e) {}
   try { dbModule.run("ALTER TABLE subscribers ADD COLUMN neighborhood TEXT DEFAULT ''"); } catch(e) {}
   try { dbModule.run("ALTER TABLE subscribers ADD COLUMN phone TEXT DEFAULT ''"); } catch(e) {}
   try { dbModule.run("UPDATE subscribers SET phone = '' WHERE phone IS NULL"); } catch(e) {}

@@ -58,7 +58,6 @@ class _CollectScreenState extends State<CollectScreen> {
   bool _debtPaid = false;
   double _totalDebt = 0;
   double _paidDebt = 0;
-  final _payController = TextEditingController();
   double _installValue = 0;
   bool _installPaid = false;
   bool _usedCombined = false;
@@ -89,7 +88,7 @@ class _CollectScreenState extends State<CollectScreen> {
 
   @override
   void dispose() {
-    _payController.dispose();
+    _paidController.dispose();
     _paidController.dispose();
     super.dispose();
   }
@@ -170,8 +169,6 @@ class _CollectScreenState extends State<CollectScreen> {
       if (_hasExtraDue) {
         _paidController.text = _combinedDue.toStringAsFixed(2);
         _calculate();
-      } else if (!_invoiceExists) {
-        _payController.text = _totalDebt.toStringAsFixed(2);
       }
     } catch (e) {
       if (!mounted) return;
@@ -179,10 +176,13 @@ class _CollectScreenState extends State<CollectScreen> {
     }
   }
 
-  Future<void> _payDebt() async {
-    final amountText = _payController.text.trim().replaceAll(',', '');
-    final amount = double.tryParse(amountText);
-    if (amount == null || amount <= 0) {
+  /// Settles [amount] against the outstanding debt.
+  ///
+  /// The caller decides the amount: تسوية passes the whole remaining total, تسوية جزئية passes
+  /// whatever the customer paid. Keeping the amount out of a shared text box is what stops the two
+  /// buttons disagreeing about how much is actually being collected.
+  Future<void> _payDebt(double amount) async {
+    if (amount <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أدخل مبلغاً صحيحاً'), backgroundColor: Colors.red));
       return;
     }
@@ -228,6 +228,63 @@ class _CollectScreenState extends State<CollectScreen> {
       setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
     }
+  }
+
+  /// Pays the debt off in full. This is the button the collector wants on almost every visit.
+  Future<void> _settleFull() => _payDebt(_totalDebt);
+
+  /// Asks for what the customer actually handed over and records a partial payment.
+  ///
+  /// The remainder stays open on the account, so the collector keeps seeing what is still owed, and
+  /// the paid part is booked to their balance exactly like a full settlement.
+  Future<void> _settlePartial() async {
+    final total = _totalDebt;
+    final controller = TextEditingController(text: (total / 2).toStringAsFixed(2));
+    final entered = await showDialog<double>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('تسوية جزئية'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('المبلغ المتبقي: \$${total.toStringAsFixed(2)}',
+                style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                labelText: 'المبلغ المدفوع (دولار)',
+                prefixIcon: Icon(Icons.payments, color: Colors.red),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+          FilledButton(onPressed: () {
+            final v = double.tryParse(controller.text.trim().replaceAll(',', ''));
+            Navigator.pop(ctx, v);
+          }, child: const Text('تسوية')),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (!mounted || entered == null) return;
+    if (entered <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أدخل مبلغاً صحيحاً'), backgroundColor: Colors.red));
+      return;
+    }
+    // Anything at or above the total is a full settlement. Offering it as "partial" would let the
+    // two buttons record the same thing twice with different wording.
+    if (entered >= total - 0.005) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('المبلغ يساوي المتبقي، استخدم تسوية'), backgroundColor: Colors.orange));
+      return;
+    }
+    await _payDebt(entered);
   }
 
   void _calculate() {
@@ -473,36 +530,18 @@ class _CollectScreenState extends State<CollectScreen> {
                 ],
               ),
               const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                decoration: BoxDecoration(
-                  color: Colors.grey[100],
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.red.withOpacity(0.3)),
-                ),
-                child: TextField(
-                  controller: _payController,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(
-                    labelText: 'المبلغ المدفوع (دولار)',
-                    prefixIcon: Icon(Icons.payments, color: Colors.red),
-                    border: InputBorder.none,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
               Row(
                 children: [
                   Expanded(
                     child: SizedBox(
                       height: 48,
-                      child: OutlinedButton.icon(
-                        onPressed: _payController.text.isNotEmpty ? () {
-                          _payController.text = _totalDebt.toStringAsFixed(2);
-                          setState(() {});
-                        } : null,
-                        icon: const Icon(Icons.paid, size: 18),
-                        label: const Text('المبلغ الكامل'),
+                      child: ElevatedButton.icon(
+                        onPressed: _saving || _debtPaid ? null : _settleFull,
+                        icon: _saving
+                            ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                            : const Icon(Icons.check, size: 18),
+                        label: const Text('تسوية'),
+                        style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
                       ),
                     ),
                   ),
@@ -510,13 +549,11 @@ class _CollectScreenState extends State<CollectScreen> {
                   Expanded(
                     child: SizedBox(
                       height: 48,
-                      child: ElevatedButton.icon(
-                        onPressed: _saving ? null : _payDebt,
-                        icon: _saving
-                            ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                            : const Icon(Icons.check, size: 18),
-                        label: const Text('تسوية / دفع'),
-                        style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+                      child: OutlinedButton.icon(
+                        onPressed: _saving || _debtPaid ? null : _settlePartial,
+                        icon: const Icon(Icons.pie_chart_outline, size: 18),
+                        label: const Text('تسوية جزئية'),
+                        style: OutlinedButton.styleFrom(foregroundColor: Colors.green[700]),
                       ),
                     ),
                   ),

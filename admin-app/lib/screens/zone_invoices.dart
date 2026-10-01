@@ -764,6 +764,15 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
         )),
       const SizedBox(width: 6),
       _invoiceMenu(inv, isPaid: isPaid),
+      // Deleting is offered on every card, including a special invoice, because there is no other
+      // way to get rid of one: regenerate needs a reading to re-price and a special invoice has
+      // none. The server still refuses anything with money on it.
+      IconButton(
+        onPressed: () => _showDeleteDialog(inv),
+        icon: const Icon(Icons.delete_outline, size: 18),
+        color: Colors.red,
+        tooltip: 'حذف الفاتورة',
+      ),
     ]);
   }
 
@@ -800,6 +809,76 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
           ),
       ],
     );
+  }
+
+  /// Removes an invoice for good, without raising a replacement.
+  ///
+  /// Used when the invoice should never have existed at all rather than when it was priced wrongly:
+  /// a special invoice typed against the wrong subscriber, or a bill raised on a mis-entered reading.
+  /// For a bill that is merely mispriced, regenerate is the right action because it leaves the old
+  /// row behind as the record of what was originally billed; this does not.
+  ///
+  /// The dialog repeats the amount before asking, so nobody deletes the wrong card in a long list,
+  /// and it says plainly that the row is gone afterwards.
+  Future<void> _showDeleteDialog(dynamic inv) async {
+    final total = _toDouble(inv['total']);
+    final number = inv['invoice_number'] ?? '';
+    final isSpecial = _toInt(inv['is_special']) == 1;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف الفاتورة', style: TextStyle(fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('سيتم حذف الفاتورة رقم $number بقيمة \$${total.toStringAsFixed(2)} '
+                '${inv['subscriber_name'] ?? ''} نهائياً.'),
+            const SizedBox(height: 10),
+            Text(
+              isSpecial
+                  ? 'هذه فاتورة خاصة، يمكنك إنشاء فاتورة خاصة جديدة بعد الحذف.'
+                  : 'إذا كان سبب الحذف هو سعر خاطئ، استخدم "حذف الفاتورة وإعادة توليدها" بدلاً من ذلك، '
+                      'فهي تُبقي سجل الفاتورة القديمة.',
+              style: const TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+            const SizedBox(height: 10),
+            const Text('لا يمكن التراجع عن هذه العملية.', style: TextStyle(color: Colors.red, fontSize: 12)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+            child: const Text('حذف'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      final res = await ApiService.deleteInvoice(_toInt(inv['id']));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('تم حذف الفاتورة رقم ${res['invoice_number']}'),
+          backgroundColor: Colors.green,
+        ));
+      }
+      // A deleted invoice leaves the special list stale as well as the month list.
+      if (isSpecial) {
+        _loadSpecial();
+      } else {
+        _load();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('تعذر حذف الفاتورة: ${e.toString().replaceFirst('Exception: ', '')}'), backgroundColor: Colors.red));
+      }
+    }
   }
 
   /// A close books money, so returning the invoice takes the money back out of the office account

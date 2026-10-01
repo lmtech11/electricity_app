@@ -165,6 +165,10 @@ class _ZoneDashboardHomeState extends State<ZoneDashboardHome> {
     return _monthYearLabel();
   }
 
+  /// Cash taken against older debts in this zone this month. Kept apart from the collection bar on
+  /// purpose, since it belongs to a previous period, but shown so it is not invisible.
+  double get _settledDebtIncome => ((_stats!['settledDebtIncome'] ?? 0) as num).toDouble();
+
   Widget _buildCollectionBar() {
     final collected = (_stats!['monthCollected'] as num?)?.toDouble() ?? 0;
     final target = (_stats!['monthTotal'] as num?)?.toDouble() ?? 0;
@@ -344,6 +348,17 @@ class _ZoneDashboardHomeState extends State<ZoneDashboardHome> {
             Colors.orange,
           ),
         ),
+        if (_settledDebtIncome > 0) ...[
+          const SizedBox(width: 12),
+          Expanded(
+            child: _statCard(
+              'تحصيل ديون سابقة',
+              '\$${_settledDebtIncome.toStringAsFixed(2)}',
+              Icons.savings,
+              Colors.teal,
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -392,6 +407,16 @@ class _ZoneDashboardHomeState extends State<ZoneDashboardHome> {
             Colors.orange,
           ),
         ),
+        if (_settledDebtIncome > 0)
+          SizedBox(
+            width: w,
+            child: _statCard(
+              'تحصيل ديون سابقة',
+              '\$${_settledDebtIncome.toStringAsFixed(2)}',
+              Icons.savings,
+              Colors.teal,
+            ),
+          ),
       ],
     );
   }

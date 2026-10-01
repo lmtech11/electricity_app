@@ -228,7 +228,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     index: _tabIndex,
                     children: [
                       _readingsBody(),
-                      CollectionView(key: _collectionKey, zone: _userZone, neighborhood: _userNeighborhood),
+                      CollectionView(
+                        key: _collectionKey,
+                        zone: _userZone,
+                        neighborhood: _userNeighborhood,
+                        // The حي chips, so a collector can move between neighborhoods the same
+                        // way they do in the readings tab.
+                        allowedHoods: _letters,
+                      ),
                       AnnualSubscriptionsView(key: _annualKey, zone: _userZone, neighborhood: _userNeighborhood),
                     ],
                   ),

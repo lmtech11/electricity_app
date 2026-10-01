@@ -17,6 +17,7 @@ const { JWT_SECRET } = require('../src/middleware/auth');
 const usersRouter = require('../src/routes/users');
 const invoicesRouter = require('../src/routes/invoices');
 const paymentsRouter = require('../src/routes/payments');
+const debtsRouter = require('../src/routes/debts');
 const { getOfficeId } = require('../src/lib/collections');
 
 const cases = [];
@@ -103,6 +104,7 @@ const setup = async () => {
   app.use('/api/collectors-routes', usersRouter);   // mounted to exercise the same paths
   app.use('/api/invoices', invoicesRouter);
   app.use('/api/payments', paymentsRouter);
+  app.use('/api/debts', debtsRouter);
   server = await new Promise(resolve => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -407,6 +409,230 @@ testCase('receipt history is listed per account with subscriber details', async 
   assert.strictEqual(res.body.length, 1);
   assert.strictEqual(res.body[0].subscriber_name, 'Moe');
   assert.strictEqual(res.body[0].amount, total);
+});
+
+/** Gives a subscriber an open debt of the given amount and returns its id. */
+function makeDebt(subscriberId, amount, month = 9, year = 2026) {
+  return getDb().insert(
+    'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
+    [subscriberId, amount, month, year]);
+}
+
+testCase('settling a debt credits the collector, not just the ledger', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Zed', ZONE]);
+  makeDebt(subId, 80);
+
+  const res = await post(`/api/debts/subscriber/${subId}/settle`, { amount: 80 }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  assert.strictEqual(res.body.remaining, 0);
+
+  // The whole point: the cash a collector takes against a debt is money they are holding.
+  const stats = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  assert.strictEqual(stats.body.collectedTotal, 80, 'the collector holds the debt money');
+  assert.strictEqual(stats.body.balance, 80, 'balance counts it like any other collection');
+
+  const other = await get('/api/collectors-routes/collectors/3/stats', adminToken);
+  assert.strictEqual(other.body.collectedTotal, 0, 'nobody else is credited');
+
+  const settlement = db.get('SELECT * FROM debt_settlements WHERE subscriber_id = ?', [subId]);
+  assert.strictEqual(settlement.collector_id, 2, 'the settlement records who took the money');
+});
+
+testCase('a debt settlement shows up in the collector receipt log', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Yan', ZONE]);
+  makeDebt(subId, 45);
+  await post(`/api/debts/subscriber/${subId}/settle`, { amount: 45 }, col1Token);
+
+  const receipts = await get('/api/collectors-routes/collectors/2/receipts', adminToken);
+  assert.strictEqual(receipts.status, 200);
+  assert.strictEqual(receipts.body.length, 1, 'the payment is listed, not invisible');
+  assert.strictEqual(receipts.body[0].subscriber_name, 'Yan');
+  assert.strictEqual(receipts.body[0].amount, 45);
+  assert.strictEqual(receipts.body[0].source, 'debt');
+});
+
+testCase('a partial debt settlement credits only what was paid and leaves the rest owed', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Ivy', ZONE]);
+  makeDebt(subId, 100);
+
+  const res = await post(`/api/debts/subscriber/${subId}/settle`, { amount: 40 }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  assert.strictEqual(res.body.paid, 40);
+  assert.strictEqual(res.body.remaining, 60);
+
+  const stats = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  assert.strictEqual(stats.body.collectedTotal, 40, 'only the part actually handed over');
+
+  const stillOwed = db.all('SELECT amount FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]);
+  assert.strictEqual(stillOwed.length, 1, 'the remainder stays on the account');
+  assert.strictEqual(stillOwed[0].amount, 60);
+});
+
+testCase('paying the same debt in two parts collects the right total', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Hal', ZONE]);
+  makeDebt(subId, 100);
+
+  await post(`/api/debts/subscriber/${subId}/settle`, { amount: 40 }, col1Token);
+  await post(`/api/debts/subscriber/${subId}/settle`, { amount: 35 }, col1Token);
+
+  // Two real cash handovers, so two receipts, and together they are the debt and not a bit more.
+  const receipts = await get('/api/collectors-routes/collectors/2/receipts', adminToken);
+  const sum = receipts.body.reduce((s, r) => s + r.amount, 0);
+  assert.strictEqual(sum, 75, 'every part is counted once and only the part actually paid');
+  const stats = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  assert.strictEqual(stats.body.collectedTotal, 75);
+  assert.strictEqual(stats.body.balance, 75);
+
+  // 25 still owed.
+  assert.strictEqual(
+    db.get('SELECT COALESCE(SUM(amount), 0) as t FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]).t,
+    25);
+});
+
+testCase('settling the same request twice does not take the money twice', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Ira', ZONE]);
+  makeDebt(subId, 60);
+  const op = 'op-settle-1';
+
+  const first = await post(`/api/debts/subscriber/${subId}/settle`, { amount: 60, client_op_id: op }, col1Token);
+  assert.strictEqual(first.status, 200, JSON.stringify(first.body));
+  const again = await post(`/api/debts/subscriber/${subId}/settle`, { amount: 60, client_op_id: op }, col1Token);
+  assert.strictEqual(again.status, 200);
+  assert.strictEqual(again.body.already_exists, true, 'the replay is recognised');
+
+  const stats = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  assert.strictEqual(stats.body.collectedTotal, 60, 'a retried request must not credit the collector twice');
+});
+
+testCase('money the office settles against a debt is booked to the office', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Ora', ZONE]);
+  makeDebt(subId, 30);
+  await post(`/api/debts/subscriber/${subId}/settle`, { amount: 30 }, adminToken);
+
+  const office = await get(`/api/collectors-routes/collectors/${getOfficeId(db)}/stats`, adminToken);
+  assert.strictEqual(office.body.collectedTotal, 30);
+  const collector = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  assert.strictEqual(collector.body.collectedTotal, 0, 'the collector did not take this one');
+});
+
+testCase('debt money shows in the month it was paid, and only then', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Wes', ZONE]);
+  // A debt carried over from an earlier period: paying it this month is income for this month, but
+  // it must not look like collection of the old period, whose figures are already published.
+  makeDebt(subId, 70, 7, 2026);
+  await post(`/api/debts/subscriber/${subId}/settle`, { amount: 70 }, col1Token);
+
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const year = String(now.getFullYear());
+  const db2 = db;
+  const paidThisMonth = db2.get(
+    "SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE strftime('%m', settled_at) = ? AND strftime('%Y', settled_at) = ?",
+    [month, year]).total;
+  assert.strictEqual(paidThisMonth, 70, 'counted in the month it was settled');
+
+  // And the year must be bound as text. Binding the JS number made this arm of the filter match
+  // nothing, which is why debt collections were missing from the account page.
+  const asNumber = db2.get(
+    "SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE strftime('%m', settled_at) = ? AND strftime('%Y', settled_at) = ?",
+    [month, parseInt(year, 10)]).total;
+  assert.strictEqual(asNumber, 0, 'SQLite will not equate INTEGER to TEXT, which is the trap');
+});
+
+testCase('the collector stats carries the account list its screens read', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Pia', ZONE]);
+  makeDebt(subId, 55);
+  await post(`/api/debts/subscriber/${subId}/settle`, { amount: 55 }, col1Token);
+
+  const stats = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  // Both admin screens read `subscribers`; without it they render "لا يوجد" forever.
+  assert.ok(Array.isArray(stats.body.subscribers), 'the account list is returned');
+  assert.strictEqual(stats.body.subscribers.length, 1);
+  assert.strictEqual(stats.body.subscribers[0].name, 'Pia');
+  assert.strictEqual(stats.body.subscribers[0].amount_paid, 55, 'and it agrees with the receipt log');
+});
+
+testCase('a wrong invoice can be deleted, but only while no money is on it', async () => {
+  seed();
+  const db = getDb();
+  const { invoiceId, total } = makeInvoice('Ula', ZONE, 9, 2);
+  await post(`/api/invoices/${invoiceId}/close`, {}, adminToken);
+
+  const refused = await del(`/api/invoices/${invoiceId}`, adminToken);
+  assert.strictEqual(refused.status, 400, 'an invoice carrying money is not deletable');
+  assert.ok(db.get('SELECT id FROM invoices WHERE id = ?', [invoiceId]), 'the invoice survives the refusal');
+
+  const unpaid = makeInvoice('Uma', ZONE, 9, 2);
+  const done = await del(`/api/invoices/${unpaid.invoiceId}`, adminToken);
+  assert.strictEqual(done.status, 200, JSON.stringify(done.body));
+  assert.strictEqual(done.body.total, unpaid.total);
+  assert.ok(!db.get('SELECT id FROM invoices WHERE id = ?', [unpaid.invoiceId]), 'the invoice is gone');
+});
+
+testCase('a special invoice is deletable too', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate, initial_reading) VALUES (?, ?, 10, 0, 0)', ['Val', ZONE]);
+  const created = await post('/api/invoices/special', {
+    subscriber_id: subId, month: 9, year: 2026, old_reading: 0, new_reading: 100, subscription: 20, kwh_rate: 0.5, paid: false,
+  }, adminToken);
+  assert.strictEqual(created.status, 200, JSON.stringify(created.body));
+  const specialId = created.body.invoice_id;
+
+  // "فاتير خاصة" has no menu entry for regenerate, so without this the office could only ever
+  // reissue it at today's rates and never remove the mistake outright.
+  const res = await del(`/api/invoices/${specialId}`, adminToken);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  assert.strictEqual(res.body.was_special, true);
+  assert.ok(!db.get('SELECT id FROM invoices WHERE id = ?', [specialId]), 'the special invoice is gone');
+});
+
+testCase('deleting an invoice releases its discounts instead of destroying them', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Tia', ZONE, 9, 2);
+  const discountId = db.insert('INSERT INTO discounts (subscriber_id, invoice_id, amount, month, year) VALUES (?, ?, 10, 9, 2026)', [subId, invoiceId]);
+
+  const res = await del(`/api/invoices/${invoiceId}`, adminToken);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  assert.strictEqual(res.body.discounts_released, 1);
+
+  const kept = db.get('SELECT * FROM discounts WHERE id = ?', [discountId]);
+  assert.ok(kept, 'the discount is not thrown away with the invoice');
+  assert.ok(!kept.invoice_id, 'it is released so a reissue picks the same allowance up again');
+});
+
+testCase('a retired invoice is not deletable, so the original billing record survives', async () => {
+  seed();
+  const db = getDb();
+  const { invoiceId } = makeInvoice('Uma', ZONE, 9, 2);
+  db.run('UPDATE invoices SET superseded_by = 999 WHERE id = ?', [invoiceId]);
+  const res = await del(`/api/invoices/${invoiceId}`, adminToken);
+  assert.strictEqual(res.status, 400);
+  assert.ok(db.get('SELECT id FROM invoices WHERE id = ?', [invoiceId]));
+});
+
+testCase('a collector cannot delete an invoice', async () => {
+  seed();
+  const { invoiceId } = makeInvoice('Sid', ZONE, 9, 2);
+  const res = await del(`/api/invoices/${invoiceId}`, col1Token);
+  assert.strictEqual(res.status, 403, 'deleting is the office’s call, not a field one');
 });
 
 async function main() {

@@ -7,7 +7,17 @@ import 'collect_screen.dart';
 class CollectionView extends StatefulWidget {
   final String zone;
   final String neighborhood;
-  const CollectionView({super.key, required this.zone, required this.neighborhood});
+
+  /// The neighborhoods a collector is allowed to collect in, comma separated as the server stores
+  /// them ("ب,ت,س"). Empty means the whole zone, which is the office account's case.
+  final List<String> allowedHoods;
+
+  const CollectionView({
+    super.key,
+    required this.zone,
+    required this.neighborhood,
+    this.allowedHoods = const [],
+  });
 
   @override
   State<CollectionView> createState() => CollectionViewState();
@@ -24,13 +34,52 @@ class CollectionViewState extends State<CollectionView> {
   final _searchController = TextEditingController();
   String _searchQuery = '';
 
+  /// The حي chips above the list. Null is every neighborhood this account may collect in.
+  ///
+  /// The list comes from the dashboard, which already holds the zone's subscribers, so the two tabs
+  /// offer the same neighborhoods and no extra request is made.
+  List<String> _hoods = [];
+  String? _selectedHood;
+
   @override
   void initState() {
     super.initState();
     final period = BillingPeriod.forCollection();
     _month = period.month;
     _year = period.year;
+    _hoods = _normalizedHoods(widget.allowedHoods);
     load();
+  }
+
+  @override
+  void didUpdateWidget(covariant CollectionView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The dashboard refreshes its snapshot after a sync, so the chips follow it.
+    final fresh = _normalizedHoods(widget.allowedHoods);
+    if (!_sameList(fresh, _hoods)) {
+      setState(() {
+        _hoods = fresh;
+        if (_selectedHood != null && !fresh.contains(_selectedHood)) _selectedHood = null;
+      });
+    }
+  }
+
+  static List<String> _normalizedHoods(List<String> raw) {
+    final out = <String>[];
+    for (final h in raw) {
+      final t = h.trim();
+      if (t.isNotEmpty && !out.contains(t)) out.add(t);
+    }
+    out.sort();
+    return out;
+  }
+
+  static bool _sameList(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   @override
@@ -56,6 +105,23 @@ class CollectionViewState extends State<CollectionView> {
   /// one place a collector can find every frozen account they are owed money from.
   bool get _inFrozenTab => _statusFilter == 'frozen';
 
+  /// Which neighborhoods to ask the server for.
+  ///
+  /// When a chip is chosen that one neighborhood is sent; otherwise the collector's assigned list
+  /// is sent, so the default view is the same as it was before the chips existed and a collector
+  /// who is given one neighborhood is never handed another one.
+  String? get _hoodQuery {
+    if (_selectedHood != null) return _selectedHood;
+    return widget.neighborhood.isNotEmpty ? widget.neighborhood : null;
+  }
+
+  void _selectHood(String? hood) {
+    final next = hood == _selectedHood ? null : hood;
+    if (next == _selectedHood) return;
+    setState(() => _selectedHood = next);
+    load();
+  }
+
   Future<void> load() async {
     if (!mounted) return;
     setState(() { _loading = true; _error = null; _invoices = []; _summary = null; });
@@ -64,7 +130,7 @@ class CollectionViewState extends State<CollectionView> {
         zone: widget.zone,
         month: _month,
         year: _year,
-        neighborhood: widget.neighborhood.isNotEmpty ? widget.neighborhood : null,
+        neighborhood: _hoodQuery,
         status: (_inDebtorsTab || _inFrozenTab) ? null : _statusFilter,
         debtors: (_inDebtorsTab || _inFrozenTab) ? true : null,
         frozen: _inFrozenTab ? true : null,
@@ -125,6 +191,11 @@ class CollectionViewState extends State<CollectionView> {
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
           child: _buildSummaryRow(),
         ),
+        if (_hoods.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(right: 12, left: 12, top: 6),
+            child: _buildHoodRow(),
+          ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: _buildSearchBar(),
@@ -252,6 +323,53 @@ class CollectionViewState extends State<CollectionView> {
         Text('$count', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: color)),
       ]),
     );
+  }
+
+  /// The حي filter, matching the readings tab so the two tabs are used the same way.
+  ///
+  /// Nothing to switch between when the account collects a single neighborhood, so the chips only
+  /// appear once there is a choice.
+  Widget _buildHoodRow() {
+    final label = widget.neighborhood.isEmpty ? widget.zone : 'الحي المخصص: ${widget.neighborhood.replaceAll(',', '،')}';
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        const Icon(Icons.place, size: 14, color: Color(0xFF0D47A1)),
+        const SizedBox(width: 4),
+        Expanded(
+          child: Text(
+            _selectedHood != null ? 'حي $_selectedHood' : label,
+            style: const TextStyle(fontSize: 11, color: Color(0xFF0D47A1), fontWeight: FontWeight.bold),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ]),
+      if (_hoods.length > 1)
+        SizedBox(
+          height: 34,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.only(top: 4),
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(left: 4),
+                child: ChoiceChip(
+                  label: const Text('كل الأحياء'),
+                  selected: _selectedHood == null,
+                  onSelected: (_) => _selectHood(null),
+                ),
+              ),
+              ..._hoods.map((h) => Padding(
+                    padding: const EdgeInsets.only(left: 4),
+                    child: ChoiceChip(
+                      label: Text(h),
+                      selected: _selectedHood == h,
+                      onSelected: (sel) => _selectHood(sel ? h : null),
+                    ),
+                  )),
+            ],
+          ),
+        ),
+    ]);
   }
 
   Widget _buildStatusTabs() {

@@ -87,4 +87,41 @@ void main() {
           reason: 'the server does not understand the frozen request the app sends');
     });
   });
+
+  group('the collection tab can switch حي', () {
+    final dashboard = File('lib/screens/dashboard_screen.dart').readAsStringSync();
+
+    test('the collection list is asked for the chosen neighborhood', () {
+      expect(collection, contains('neighborhood: _hoodQuery'),
+          reason: 'the collection list ignores the neighborhood chip the collector tapped');
+    });
+
+    test('with no chip chosen it keeps asking for the account\'s own neighborhoods', () {
+      expect(collection, contains('return widget.neighborhood.isNotEmpty ? widget.neighborhood : null;'),
+          reason: 'the default view stopped being scoped to the collector\'s assigned neighborhoods');
+    });
+
+    test('a chosen neighborhood overrides the default', () {
+      expect(collection, contains('if (_selectedHood != null) return _selectedHood;'),
+          reason: 'tapping a neighborhood chip does not change what the server is asked for');
+    });
+
+    test('tapping a chip reloads the list', () {
+      expect(collection, contains('void _selectHood(String? hood)'));
+      expect(collection, contains('_selectHood(sel ? h : null)'),
+          reason: 'the neighborhood chips are not wired to a selection');
+    });
+
+    test('the chips are the neighborhoods the dashboard already holds', () {
+      expect(collection, contains('_hoods = _normalizedHoods(widget.allowedHoods);'),
+          reason: 'the collection tab would need its own copy of the zone neighborhoods');
+      expect(dashboard, contains('allowedHoods: _letters'),
+          reason: 'the dashboard does not hand the collection tab its neighborhoods');
+    });
+
+    test('there is nothing to switch when only one neighborhood is assigned', () {
+      expect(collection, contains('if (_hoods.length > 1)'),
+          reason: 'a single-neighborhood account is shown a pointless chip row');
+    });
+  });
 }

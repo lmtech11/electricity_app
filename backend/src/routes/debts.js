@@ -2,8 +2,38 @@ const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
 const { replayOf, rememberOp } = require('../lib/idempotency');
+const { accountIdFor, recordCollection } = require('../lib/collections');
 
 const router = express.Router();
+
+/**
+ * Writes one payment against one debt and books the cash to the collector who took it.
+ *
+ * The old code only wrote debt_settlements, which meant money collected in the الديون tab never
+ * reached anybody's balance and never showed up in a receipt log: the same payment made through
+ * the invoice screen credited the collector, but the same payment made against an old debt was
+ * invisible. Both paths now book through here, so the balance is the same either way.
+ *
+ * `invoiceId` is null for a debt with no invoice behind it, which is the normal case for a frozen
+ * account: the receipt still carries the subscriber and the collector.
+ */
+function settleOneDebt(db, { debt, subscriberId, pay, user, note }) {
+  const collectorId = accountIdFor(db, user);
+  db.insert(
+    `INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at, collector_id)
+     VALUES (?, ?, ?, datetime('now', '+3 hours'), ?)`,
+    [debt.id, subscriberId, pay, collectorId]
+  );
+  recordCollection(db, {
+    invoiceId: null,
+    subscriberId,
+    collectorId,
+    amount: pay,
+    source: 'debt',
+    note: note || 'تسوية دين',
+  });
+  return collectorId;
+}
 
 router.get('/', auth, (req, res) => {
   try {
@@ -113,11 +143,11 @@ router.post('/subscriber/:subscriberId/settle', auth, (req, res) => {
       paid += pay;
 
       if (pay >= debtAmount) {
-        db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, subId, debtAmount]);
+        settleOneDebt(db, { debt, subscriberId: subId, pay: debtAmount, user: req.user });
         db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
       } else {
         const remainder = debtAmount - pay;
-        db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, subId, pay]);
+        settleOneDebt(db, { debt, subscriberId: subId, pay, user: req.user });
         db.run('UPDATE debts SET amount = ?, settled = 1 WHERE id = ?', [pay, debt.id]);
         db.insert(
           'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, parent_debt_id) VALUES (?, ?, 0, ?, ?, ?)',
@@ -139,7 +169,7 @@ router.post('/settle/:id', auth, (req, res) => {
     if (!debt) return res.status(404).json({ error: 'الدين غير موجود' });
     if (debt.settled) return res.status(400).json({ error: 'الدين مسوّى مسبقاً' });
 
-    db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, debt.subscriber_id, Number(debt.amount)]);
+    settleOneDebt(db, { debt, subscriberId: debt.subscriber_id, pay: Number(debt.amount), user: req.user });
     db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
     res.json({ message: 'تم تسوية الدين' });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
@@ -156,13 +186,13 @@ router.post('/settle/:id/partial', auth, (req, res) => {
     if (debt.settled) return res.status(400).json({ error: 'الدين مسوّى مسبقاً' });
 
     if (amount >= debt.amount) {
-      db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, debt.subscriber_id, Number(debt.amount)]);
+      settleOneDebt(db, { debt, subscriberId: debt.subscriber_id, pay: Number(debt.amount), user: req.user });
       db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
       return res.json({ message: 'تم تسوية الدين بالكامل' });
     }
 
     const remainder = debt.amount - amount;
-    db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, debt.subscriber_id, Number(amount)]);
+    settleOneDebt(db, { debt, subscriberId: debt.subscriber_id, pay: Number(amount), user: req.user });
     db.run('UPDATE debts SET amount = ? WHERE id = ?', [amount, debt.id]);
     db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
 

@@ -521,6 +521,14 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
               ),
             _statusBadge(status),
             _invoiceMenu(inv, isPaid: isPaid),
+            // Visible on every card, so a wrong invoice can be removed without hunting through a
+            // menu. The server refuses anything carrying money.
+            IconButton(
+              onPressed: () => _showDeleteDialog(inv),
+              icon: const Icon(Icons.delete_outline, size: 18),
+              color: Colors.red,
+              tooltip: 'حذف الفاتورة',
+            ),
           ]),
           const SizedBox(height: 6),
           _infoRow('الجابي', inv['collector_name'] ?? ''),
@@ -576,6 +584,57 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
           ),
       ],
     );
+  }
+
+  /// Removes an invoice for good, without raising a replacement.
+  ///
+  /// For an invoice that should never have existed rather than one that was priced wrongly: for a
+  /// mispriced bill, regenerate is right because it keeps the old row as the record of what was
+  /// originally billed, and this does not. The amount is repeated before asking so the wrong card
+  /// cannot be deleted by accident in a long list.
+  Future<void> _showDeleteDialog(dynamic inv) async {
+    final total = _toDouble(inv['total']);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف الفاتورة', style: TextStyle(fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('سيتم حذف الفاتورة رقم ${inv['invoice_number'] ?? ''} بقيمة \$${total.toStringAsFixed(2)} '
+                '${inv['subscriber_name'] ?? ''} نهائياً.'),
+            const SizedBox(height: 10),
+            const Text('لا يمكن التراجع عن هذه العملية.', style: TextStyle(color: Colors.red, fontSize: 12)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+            child: const Text('حذف'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    try {
+      final res = await ApiService.deleteInvoice(_toInt(inv['id']));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('تم حذف الفاتورة رقم ${res['invoice_number']}'),
+          backgroundColor: Colors.green,
+        ));
+      }
+      _load();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('تعذر حذف الفاتورة: ${e.toString().replaceFirst('Exception: ', '')}'), backgroundColor: Colors.red));
+      }
+    }
   }
 
   /// A close books money, so returning the invoice takes the money back out of the office account and

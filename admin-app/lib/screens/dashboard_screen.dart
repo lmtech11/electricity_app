@@ -104,6 +104,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  /// Money taken against old debts this month. The server keeps it out of "إجمالي المحصّل" on
+  /// purpose — that figure answers "how much of this month's billing was paid" — but it was also
+  /// returned by nothing on screen, so cash collected in cash against an old bill was invisible
+  /// here. Shown as its own figure, and only once it is non-zero so the row keeps its shape.
+  double get _settledDebtIncome => ((_stats!['settledDebtIncome'] ?? 0) as num).toDouble();
+
   Widget _buildDesktopStats() {
     final label = _monthYearLabel();
     final colLabel = label.isEmpty ? 'إجمالي المحصّل هذا الشهر' : 'إجمالي المحصّل ($label)';
@@ -115,6 +121,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
       Expanded(child: _statCard('عدد المشتركين النشطين', '${_stats!['activeSubscribers'] ?? 0}', Icons.people, Colors.blue)),
       const SizedBox(width: 12),
       Expanded(child: _statCard('عدد الجباة', '${_stats!['collectorCount'] ?? 0}', Icons.person, Colors.orange)),
+      if (_settledDebtIncome > 0) ...[
+        const SizedBox(width: 12),
+        Expanded(child: _statCard('تحصيل ديون سابقة', '\$${_settledDebtIncome.toStringAsFixed(2)}', Icons.savings, Colors.teal)),
+      ],
     ]);
   }
 
@@ -127,6 +137,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       SizedBox(width: w, child: _statCard('الديون المفتوحة', '\$${((_stats!['openDebt'] ?? 0) as num).toStringAsFixed(2)}', Icons.warning, Colors.red)),
       SizedBox(width: w, child: _statCard('المشتركين النشطين', '${_stats!['activeSubscribers'] ?? 0}', Icons.people, Colors.blue)),
       SizedBox(width: w, child: _statCard('الجباة', '${_stats!['collectorCount'] ?? 0}', Icons.person, Colors.orange)),
+      if (_settledDebtIncome > 0) SizedBox(width: w, child: _statCard('تحصيل ديون سابقة', '\$${_settledDebtIncome.toStringAsFixed(2)}', Icons.savings, Colors.teal)),
     ]);
   }
 

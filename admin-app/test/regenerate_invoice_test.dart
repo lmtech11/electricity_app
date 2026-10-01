@@ -16,6 +16,7 @@ void main() {
     test('the API call points at the endpoint the server serves', () {
       expect(api, contains('/regenerate'));
       expect(api, contains('regenerateInvoice'));
+      expect(api, contains('deleteInvoice'));
     });
 
     for (final (name, source) in [('invoices list', invoices), ('zone invoices list', zoneInvoices)]) {
@@ -54,6 +55,17 @@ void main() {
           expect(source, contains('_showUncloseDialog'));
           expect(source, contains('ApiService.uncloseInvoice'),
               reason: 'the reason collected is never sent');
+        });
+
+        test('a wrong invoice can be deleted outright', () {
+          expect(source, contains('deleteInvoice'),
+              reason: 'the delete call is missing');
+          expect(source, contains('_showDeleteDialog'),
+              reason: 'the delete confirmation dialog is not implemented');
+          expect(source, contains('حذف الفاتورة'),
+              reason: 'no Arabic label for the delete action');
+          expect(source, contains('نهائياً'),
+              reason: 'the dialog does not warn that deletion is final');
         });
 
         test('returning a closed invoice asks why, and will not go through without it', () {
