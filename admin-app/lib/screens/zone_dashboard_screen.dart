@@ -10,7 +10,6 @@ import 'zone_settings.dart';
 import 'zone_expenses.dart';
 import 'zone_annual_subscribers.dart';
 import 'zone_summary.dart';
-import 'zone_balance.dart';
 import 'zone_annual_record.dart';
 
 class ZoneDashboardScreen extends StatefulWidget {
@@ -34,7 +33,6 @@ class _ZoneDashboardScreenState extends State<ZoneDashboardScreen> {
     _NavItem('المصاريف', Icons.build),
     _NavItem('الاشتراكات السنوية', Icons.calendar_today),
     _NavItem('ملخص', Icons.summarize),
-    _NavItem('الخلاصة', Icons.balance),
     _NavItem('سجل سنوي', Icons.date_range),
     _NavItem('الإعدادات', Icons.settings),
   ];
@@ -53,7 +51,6 @@ class _ZoneDashboardScreenState extends State<ZoneDashboardScreen> {
       ZoneExpenses(zoneName: widget.zoneName),
       ZoneAnnualSubscribers(zoneName: widget.zoneName),
       ZoneSummary(zoneName: widget.zoneName),
-      ZoneBalance(zoneName: widget.zoneName),
       ZoneAnnualRecord(zoneName: widget.zoneName),
       ZoneSettings(zoneName: widget.zoneName),
     ];
