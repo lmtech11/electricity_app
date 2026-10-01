@@ -70,19 +70,24 @@ void main() {
   });
 
   group('the receipt itemises a combined payment', () {
-    test('it names the invoice and the old debt separately', () {
-      expect(printer, contains('المبلغ المستحق (فاتورة'));
-      expect(printer, contains('دين قديم'));
-      expect(printer, contains('المجموع'));
+    // The order the office collects in: the whole bill first, then what it was made of, then what
+    // was handed over, then what is left. المجموع has to come before the two parts it splits into.
+    test('the total comes first, then the invoice and the old debt under it', () {
+      final total = printer.indexOf("_amountBlock('المجموع', data.combinedDue, data.exchangeRate)");
+      final invoice = printer.indexOf("_amountBlock('فاتورة شهر \${_monthName(data.monthNum)}'");
+      final debt = printer.indexOf("_amountBlock('دين سابق', data.debtTotal, data.exchangeRate)");
+      expect(total, greaterThan(0), reason: 'the combined receipt has no المجموع line');
+      expect(invoice, greaterThan(total), reason: 'فاتورة شهر is not printed under المجموع');
+      expect(debt, greaterThan(invoice), reason: 'دين سابق is not printed under فاتورة شهر');
     });
 
     test('it shows each old debt by its own month when the server itemises them', () {
       expect(printer, contains('debtLines'));
-      expect(printer, contains('دين قديم \${_monthName(d.originalMonth)}'));
+      expect(printer, contains('دين سابق \${_monthName(d.originalMonth)}'));
     });
 
-    test('an unpaid remainder keeps the label it always had', () {
-      expect(printer, contains('المتبقي (دين جديد)'));
+    test('a remaining amount is shown as new debt', () {
+      expect(printer, contains("_amountBlock('دين جديد', data.remaining, data.exchangeRate)"));
     });
 
     test('an ordinary invoice receipt is not relabelled', () {

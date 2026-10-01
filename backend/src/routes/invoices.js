@@ -142,7 +142,15 @@ router.get('/', auth, (req, res) => {
       unpaid: db.get(`SELECT COUNT(*) as count, COALESCE(SUM(i.total), 0) as total${from}${summaryWhere} AND i.status = 'debt'`, summaryParams),
     };
 
-    const invoices = db.all(`SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.neighborhood, s.phone as subscriber_phone, s.is_active, s.installation_value, s.installation_paid, u.name as collector_name, r.month, r.year, r.old_reading, r.new_reading, r.consumption, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount${from}${where} ORDER BY i.id DESC`, params);
+    // old_debt_total: what the customer already owed before this bill, so the card can show the
+    // two parts separately (this month plus what came before) the way the receipt does.
+    // Invoice-linked debts are left out: they are an unpaid invoice's own remainder, which the card
+    // already shows as the invoice's remaining, and counting both would bill the same money twice.
+    // What is left matches the "دين سابق" the receipt prints, so the card and the paper agree.
+    const invoices = db.all(`SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.neighborhood, s.phone as subscriber_phone, s.is_active, s.installation_value, s.installation_paid, u.name as collector_name, r.month, r.year, r.old_reading, r.new_reading, r.consumption, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount,
+      (SELECT COALESCE(SUM(d.amount), 0) FROM debts d
+        WHERE d.subscriber_id = i.subscriber_id AND d.settled = 0 AND d.invoice_id IS NULL) as old_debt_total
+      ${from}${where} ORDER BY i.id DESC`, params);
     attachRatesToAll(db, invoices);
 
     if (req.query.debtors === 'true' || req.query.debtors === '1' || req.query.frozen === 'true' || req.query.frozen === '1') {

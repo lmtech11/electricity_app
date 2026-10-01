@@ -493,6 +493,7 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
     final paid = (inv['paid'] as num?)?.toDouble() ?? 0;
     final remaining = total - paid;
     final discountAmount = _toDouble(inv['discount_amount']);
+    final oldDebt = _toDouble(inv['old_debt_total']);
     final isPaid = paid > 0 || status == 'paid';
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
@@ -534,6 +535,13 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
           _infoRow('الجابي', inv['collector_name'] ?? ''),
           const SizedBox(height: 2),
           _infoRow('الشهر', '${_arabicMonth(inv['month'])} ${inv['year']}'),
+          // What the customer already owed before this bill, on the same line the receipt calls
+          // "دين سابق", so the office can see this month and the arrears together without opening
+          // the account. It is the old debt only: this invoice's own remaining is in المتبقي below.
+          if (oldDebt > 0.005) ...[
+            const SizedBox(height: 2),
+            _infoRow('دين سابق', '\$${oldDebt.toStringAsFixed(2)}', valueColor: Colors.red),
+          ],
           if (discountAmount > 0) ...[
             const SizedBox(height: 2),
             _infoRow('الخصم', '-\$${discountAmount.toStringAsFixed(2)}', valueColor: Colors.green),

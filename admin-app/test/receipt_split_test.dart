@@ -13,6 +13,8 @@ void main() {
   final serverStats = File('../backend/src/routes/users.js').readAsStringSync();
   final page = File('lib/screens/collector_detail_page.dart').readAsStringSync();
   final printer = File('../collector-app/lib/services/printer_service.dart').readAsStringSync();
+  final serverInvoices = File('../backend/src/routes/invoices.js').readAsStringSync();
+  final invoicesScreen = File('lib/screens/invoices_screen.dart').readAsStringSync();
 
   group('the server records what each part of a combined payment paid for', () {
     test('the receipt row keeps the total alongside the two parts', () {
@@ -76,15 +78,37 @@ void main() {
     });
   });
 
-  group('the printed receipt keeps its existing wording', () {
-    test('the old-debt and new-debt labels are unchanged', () {
-      expect(printer, contains('المتبقي (دين جديد)'),
-          reason: 'a part payment must still be labelled as it always was');
+  group('the printed receipt follows the office collection order', () {
+    test('a remaining amount is labelled دين جديد', () {
+      expect(printer, contains("_amountBlock('دين جديد', data.remaining, data.exchangeRate)"),
+          reason: 'what is left after a combined payment is new debt and must read as such');
     });
 
     test('a plain invoice receipt is still headed المجموع', () {
       // The combined wording is added; it must not replace the ordinary case.
       expect(printer, contains("_amountBlock('المجموع', data.amountDue, data.exchangeRate)"));
+    });
+
+    test('the total is printed before the two parts it splits into', () {
+      final total = printer.indexOf("_amountBlock('المجموع', data.combinedDue, data.exchangeRate)");
+      final invoice = printer.indexOf("_amountBlock('فاتورة شهر \${_monthName(data.monthNum)}'");
+      final debt = printer.indexOf("_amountBlock('دين سابق', data.debtTotal, data.exchangeRate)");
+      expect(total, greaterThan(0));
+      expect(invoice, greaterThan(total));
+      expect(debt, greaterThan(invoice));
+    });
+  });
+
+  group('the admin invoice card shows what was already owed', () {
+    test('it carries the old debt figure and labels it دين سابق', () {
+      expect(serverInvoices, contains('old_debt_total'),
+          reason: 'the invoice list does not tell the card what the customer already owed');
+      expect(invoicesScreen, contains('دين سابق'));
+    });
+
+    test('the figure leaves out the bill own remainder', () {
+      // Otherwise a part-paid bill shows its remaining twice: once as المتبقي, once as old debt.
+      expect(serverInvoices, contains('invoice_id IS NULL'));
     });
   });
 }

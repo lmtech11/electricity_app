@@ -19,12 +19,14 @@ for (const file of suites) {
   const out = `${res.stdout || ''}${res.stderr || ''}`;
   process.stdout.write(out.replace(/^/gm, '  '));
 
-  const match = out.match(/(\d+)\/(\d+) passed/);
+  // Suites report either "18/18 passed" or "8 passed, 0 failed", so both shapes are read here.
+  // Without the second form a passing suite is counted as a failure.
+  const match = out.match(/(\d+)(?:\/\d+)? passed(?:, (\d+) failed)?/);
   if (res.status !== 0 || !match) {
     failedSuites++;
     continue;
   }
-  total += Number(match[1]);
+  total += Number(match[1]) - (Number(match[2]) || 0);
 }
 
 console.log(`\n${total} passed across ${suites.length - failedSuites}/${suites.length} suites`);

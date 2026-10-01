@@ -203,6 +203,7 @@ class PrinterService {
         zone: subscriber.zone ?? '',
         invoiceNumber: '',
         month: '',
+        monthNum: 0,
         date: _formatDate(),
         subscriberName: subscriber.name,
         meterNumber: subscriber.meterNumber.isNotEmpty ? subscriber.meterNumber : subscriber.id.toString(),
@@ -252,6 +253,7 @@ class PrinterService {
         zone: invoice['zone'] as String? ?? subscriber.zone ?? '',
         invoiceNumber: (invoice['invoice_number'] ?? invoice['id']).toString(),
         month: _monthName((invoice['month'] as num?)?.toInt() ?? DateTime.now().month),
+        monthNum: (invoice['month'] as num?)?.toInt() ?? DateTime.now().month,
         date: _formatDate(),
         subscriberName: subscriber.name,
         meterNumber: subscriber.meterNumber.isNotEmpty ? subscriber.meterNumber : subscriber.id.toString(),
@@ -298,6 +300,7 @@ class PrinterService {
       zone: invoice['zone'] as String? ?? subscriber.zone ?? '',
       invoiceNumber: (invoice['invoice_number'] ?? invoice['id']).toString(),
       month: _monthName((invoice['month'] as num?)?.toInt() ?? DateTime.now().month),
+      monthNum: (invoice['month'] as num?)?.toInt() ?? DateTime.now().month,
       date: _formatDate(),
       subscriberName: subscriber.name,
       meterNumber: subscriber.meterNumber.isNotEmpty ? subscriber.meterNumber : subscriber.id.toString(),
@@ -624,28 +627,32 @@ class PrinterService {
             line('العداد السابق', data.oldReading),
             line('الكيلوات المستهلكة', data.consumption),
 const Divider(thickness: 2),
+          // The office collects the current month first and then whatever the customer still owes from
+          // before, so the receipt is laid out as the total, then what it was made of, then what
+          // was handed over, then what is left. That matches the order the money is actually taken.
           if (data.discount > 0) ...[
             _amountBlock('المجموع', data.amountDue + data.discount, data.exchangeRate),
             line('الخصم', '-\$${data.discount.toStringAsFixed(2)}'),
             _amountBlock('المجموع بعد الخصم', data.amountDue, data.exchangeRate),
-          ] else if (data.combinedDue > 0.005)
-            // Combined receipts name the two parts, so the customer can see the invoice and the
-            // old debt separately instead of one figure. The label change is confined to this
-            // case: a plain invoice receipt keeps "المجموع" as before.
-            _amountBlock('المبلغ المستحق (فاتورة ${data.month})', data.amountDue, data.exchangeRate)
-          else
+          ] else if (data.combinedDue > 0.005) ...[
+            // المجموع comes first and the two parts sit under it, so the customer sees the whole
+            // bill for this visit broken into this month and the arrears, rather than one figure
+            // that looks like a single month's charge.
+            _amountBlock('المجموع', data.combinedDue, data.exchangeRate),
+            _amountBlock('فاتورة شهر ${_monthName(data.monthNum)}', data.amountDue, data.exchangeRate),
+            if (data.debtTotal > 0.005) ...[
+              _amountBlock('دين سابق', data.debtTotal, data.exchangeRate),
+              // One line per period when the server told us which months were cleared, so a customer
+              // paying several old bills can see each one. Falls back to the single figure above.
+              for (final d in data.debtLines)
+                _amountBlock('دين سابق ${_monthName(d.originalMonth)}', d.amount, data.exchangeRate),
+            ],
+            if (data.installValue > 0.005) _amountBlock('التركيب', data.installValue, data.exchangeRate),
+          ] else
+            // A plain invoice receipt: nothing old was chased, so it keeps "المجموع" as before.
             _amountBlock('المجموع', data.amountDue, data.exchangeRate),
-          if (data.debtTotal > 0.005) ...[
-            _amountBlock('دين قديم', data.debtTotal, data.exchangeRate),
-            // One line per period when the server told us which months were cleared, so a customer
-            // paying several old bills can see each one. Falls back to the single figure above.
-            for (final d in data.debtLines)
-              _amountBlock('دين قديم ${_monthName(d.originalMonth)}', d.amount, data.exchangeRate),
-          ],
-          if (data.installValue > 0.005) _amountBlock('التركيب', data.installValue, data.exchangeRate),
-          if (data.combinedDue > 0.005) _amountBlock('المجموع', data.combinedDue, data.exchangeRate),
           _amountBlock('المدفوع', data.paid, data.exchangeRate),
-          if (data.remaining > 0.01) _amountBlock('المتبقي (دين جديد)', data.remaining, data.exchangeRate),
+          if (data.remaining > 0.01) _amountBlock('دين جديد', data.remaining, data.exchangeRate),
           ],
           const Divider(thickness: 2),
           const SizedBox(height: 6),
@@ -793,6 +800,9 @@ class _ReceiptData {
   final String zone;
   final String invoiceNumber;
   final String month;
+  /// The month as a number, kept alongside the name so a line can be labelled "فاتورة شهر ايلول"
+  /// rather than repeating the name that is already printed in the header.
+  final int monthNum;
   final String date;
   final String subscriberName;
   final String meterNumber;
@@ -824,6 +834,7 @@ class _ReceiptData {
     required this.zone,
     required this.invoiceNumber,
     required this.month,
+    required this.monthNum,
     required this.date,
     required this.subscriberName,
     required this.meterNumber,
