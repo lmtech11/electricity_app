@@ -53,6 +53,9 @@ async function check(name, fn) {
 
 const db = () => getDb();
 const officeId = () => db().get('SELECT id FROM users WHERE is_office = 1').id;
+// Looked up by name rather than hardcoded: clear() re-inserts the users, so the id a collector had
+// in one test is not the id it has in the next.
+const collectorId = () => db().get("SELECT id FROM users WHERE name = 'جابي'").id;
 const receiptsOn = (id) => db().get('SELECT COUNT(*) as c FROM receipt_payments WHERE invoice_id = ?', [id]).c;
 
 /**
@@ -96,7 +99,7 @@ function seed({ total = 120, discount = 0, closedWith, foreignReceipt = false, o
     if (paid > 0) {
       d.insert(`INSERT INTO receipt_payments (invoice_id, subscriber_id, collector_id, amount, source, note)
                 VALUES (?, ?, ?, ?, 'admin', 'إغلاق من الإدارة')`,
-        [invoiceId, subscriberId, foreignReceipt ? 2 : officeId(), paid]);
+        [invoiceId, subscriberId, foreignReceipt ? collectorId() : officeId(), paid]);
     }
   }
   return { invoiceId, subscriberId, total };
@@ -204,14 +207,39 @@ async function main() {
     assert.strictEqual(debts[0].amount, 74.64, 'the debt figure the office was chasing was overwritten');
   });
 
-  await check('a period with no debt row gets one, so the reopened invoice can be chased', async () => {
+  await check('a debt the customer paid earlier on the same period is not dragged back open', async () => {
     clear();
-    const { invoiceId, subscriberId, total } = seed({ total: 91.5, closedWith: 91.5 });
-    await post(`/invoices/${invoiceId}/unclose`, adminToken, { reason: 'خطأ' });
-    const debts = db().all('SELECT amount, settled FROM debts WHERE subscriber_id = ?', [subscriberId]);
-    assert.strictEqual(debts.length, 1, 'the reopened invoice has no debt against it');
-    assert.strictEqual(debts[0].settled, 0);
-    assert.strictEqual(debts[0].amount, total);
+    // Closing settles the whole period, so reopening has to look at the whole period too. But this
+    // debt carries a settlement row: the money was really collected on another invoice that month,
+    // so returning this one must not resurrect it as if it were still owed.
+    const { invoiceId, subscriberId } = seed({ total: 91.5, closedWith: 91.5 });
+    const d = db();
+    const paidDebt = d.insert(
+      'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, 30, 1, 9, 2026)',
+      [subscriberId]);
+    d.insert('INSERT INTO debt_settlements (debt_id, subscriber_id, amount, collector_id) VALUES (?, ?, 30, 2)',
+      [paidDebt, subscriberId]);
+    const res = await post(`/invoices/${invoiceId}/unclose`, adminToken, { reason: 'خطأ' });
+    assert.strictEqual(res.status, 200, `unclose failed: ${JSON.stringify(res.body)}`);
+    assert.strictEqual(d.get('SELECT settled FROM debts WHERE id = ?', [paidDebt]).settled, 1,
+      'a debt that was really paid was reopened, so the customer is chased twice for it');
+  });
+
+  await check("this invoice's own remainder is reopened even with a settlement row", async () => {
+    clear();
+    // A debt linked to the invoice is that invoice's remainder, so it belongs to this bill whatever
+    // its paperwork says. Closing takes it to settled; returning the bill has to take it back.
+    const { invoiceId, subscriberId } = seed({ total: 91.5, closedWith: 91.5 });
+    const d = db();
+    const ownId = d.insert(
+      'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id) VALUES (?, 5, 1, 9, 2026, ?)',
+      [subscriberId, invoiceId]);
+    d.insert('INSERT INTO debt_settlements (debt_id, subscriber_id, amount, collector_id) VALUES (?, ?, 5, 2)',
+      [ownId, subscriberId]);
+    const res = await post(`/invoices/${invoiceId}/unclose`, adminToken, { reason: 'خطأ' });
+    assert.strictEqual(res.status, 200, `unclose failed: ${JSON.stringify(res.body)}`);
+    assert.strictEqual(d.get('SELECT settled FROM debts WHERE id = ?', [ownId]).settled, 0,
+      "the invoice's own remainder is still marked settled, so the bill looks unpaid but cannot be chased");
   });
 
   await check('a reason is required', async () => {
@@ -236,12 +264,20 @@ async function main() {
     assert.strictEqual(res.status, 400);
   });
 
-  await check("a collector's receipt on the invoice is refused", async () => {
+  await check("a collector's receipt is taken back too, and the collector is left owing it", async () => {
     clear();
+    // A collector closes what they collect, so most receipts are not the office's. Refusing to
+    // reopen those made the button look broken for exactly the bills it was needed for.
     const { invoiceId } = seed({ closedWith: 120, foreignReceipt: true });
+    const before = Number(db().get(`SELECT COALESCE(SUM(amount),0) as c FROM receipt_payments WHERE collector_id = ?`, [collectorId()]).c);
     const res = await post(`/invoices/${invoiceId}/unclose`, adminToken, { reason: 'خطأ' });
-    assert.strictEqual(res.status, 400, `status ${res.status}`);
-    assert.strictEqual(receiptsOn(invoiceId), 1, "the collector's money was deleted anyway");
+    assert.strictEqual(res.status, 200, `status ${res.status}: ${JSON.stringify(res.body)}`);
+    assert.strictEqual(receiptsOn(invoiceId), 0, "the collector's receipt survived the reopen");
+    assert.strictEqual(res.body.removed_collector, 120, 'the amount taken back is reported');
+    // The collector no longer holds this receipt, so it shows up in what they owe the office.
+    const after = db().get(`SELECT COALESCE(SUM(amount),0) as c FROM receipt_payments WHERE collector_id = ?`, [collectorId()]);
+    assert.strictEqual(Number(after.c), before - 120, 'the collector money was never taken off them');
+    assert.strictEqual(db().get('SELECT status FROM invoices WHERE id = ?', [invoiceId]).status, 'debt');
   });
 
   await check('a receipt the office already handed over is refused, with the numbers', async () => {

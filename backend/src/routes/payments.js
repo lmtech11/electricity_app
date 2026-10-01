@@ -40,7 +40,14 @@ router.post('/collect', auth, (req, res) => {
     if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
 
     const dueInvoice = Math.max(0, toNum(invoice.total) - toNum(invoice.paid));
-    const openDebts = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 ORDER BY original_year, original_month, id', [subscriber_id]);
+    // Only debts that stand on their own are extra money owed. A debt tied to an invoice is that
+    // invoice's own unpaid remainder, and dueInvoice above is already that same figure, so counting
+    // the row as well would ask the customer for it twice.
+    const openDebts = db.all(
+      `SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL
+       ORDER BY original_year, original_month, id`,
+      [subscriber_id]
+    );
     const dueDebt = openDebts.reduce((s, d) => s + toNum(d.amount), 0);
     const installValue = toNum(sub.installation_value);
     const dueInstall = toNum(sub.installation_paid) ? 0 : installValue;

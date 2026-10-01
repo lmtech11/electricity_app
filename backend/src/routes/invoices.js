@@ -695,15 +695,15 @@ router.post('/:id/unclose', auth, adminOnly, (req, res) => {
     if (!reason) return res.status(400).json({ error: 'سبب الإرجاع مطلوب' });
 
     const officeId = getOfficeId(db);
+    // Receipts can sit against a named collector rather than the office, because a collector closes
+    // what they collect. Returning the invoice has to reach those too, otherwise the button only
+    // worked for bills the office itself had closed.
     const foreign = db.get(
       `SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount
        FROM receipt_payments WHERE invoice_id = ? AND (collector_id IS NULL OR collector_id <> ?)`,
       [id, officeId]);
-    if (toNum(foreign?.count) > 0) {
-      return res.status(400).json({
-        error: 'توجد سندات على هذه الفاتورة باسم جابي، لا يمكن الإرجاع من الإدارة',
-      });
-    }
+    const foreignCount = toNum(foreign?.count);
+    const foreignAmount = Math.round(toNum(foreign?.amount) * 100) / 100;
 
     const officeReceipts = db.get(
       `SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount
@@ -735,37 +735,57 @@ router.post('/:id/unclose', auth, adminOnly, (req, res) => {
     if (removed > 0) {
       db.run('DELETE FROM receipt_payments WHERE invoice_id = ? AND collector_id = ?', [id, officeId]);
     }
+    if (foreignCount > 0) {
+      db.run('DELETE FROM receipt_payments WHERE invoice_id = ? AND (collector_id IS NULL OR collector_id <> ?)',
+        [id, officeId]);
+    }
 
     const total = toNum(invoice.total);
     db.run("UPDATE invoices SET paid = 0, remaining = ?, status = 'debt' WHERE id = ?", [total, id]);
 
     const m = invoice.month, y = invoice.year;
+    let reopenedDebts = 0;
     if (m != null && y != null) {
-      // The exact inverse of what closing did, which settles every debt row for the period. The
-      // amounts are left alone on purpose: closing never set them, and a debt figure the office was
-      // chasing before the mistake is not this route's to overwrite. A row is only created when the
-      // period has none at all, otherwise the reopened invoice could never be chased.
+      // Closing settles the whole period for this subscriber (see the close route), so the exact
+      // inverse has to look at the same period. Blanket-reopening every settled debt of the period
+      // would drag back bills the customer genuinely paid on another invoice of the same month,
+      // which is the same mistake in reverse.
+      //
+      // The split is on whether the money was ever actually collected: a debt_settlements row means
+      // somebody paid it and it stays settled however the invoice is returned. A debt that is
+      // settled with no settlement row was closed by the invoice and never collected, so that is
+      // what gets reopened. Debt tied to this very invoice is included whatever it looks like,
+      // since it is this invoice's own remainder and not somebody else's bill.
       db.run(
-        'UPDATE debts SET settled = 0 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
+        `UPDATE debts SET settled = 0
+         WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 1
+           AND (invoice_id = ? OR NOT EXISTS (
+             SELECT 1 FROM debt_settlements t WHERE t.debt_id = debts.id))`,
+        [invoice.subscriber_id, m, y, id]);
+      const row = db.get(
+        'SELECT COUNT(*) as c FROM debts WHERE subscriber_id = ? AND settled = 0 AND original_month = ? AND original_year = ?',
         [invoice.subscriber_id, m, y]);
-      // sql.js returns the database from run(), so the row count has to be asked for separately.
-      const rowsForPeriod = typeof db.getRowsModified === 'function'
-        ? db.getRowsModified()
-        : db.get('SELECT COUNT(*) as c FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
-          [invoice.subscriber_id, m, y]).c;
-      if (toNum(rowsForPeriod) === 0) {
-        db.insert('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
-          [invoice.subscriber_id, total, m, y]);
+      reopenedDebts = toNum(row?.c);
+
+      // If the period has no debt row at all the reopened invoice would never be chased on its own.
+      // One is created for it, tied to the invoice so the two are never counted as separate bills.
+      if (reopenedDebts === 0) {
+        db.run(
+          'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id) VALUES (?, ?, 0, ?, ?, ?)',
+          [invoice.subscriber_id, total, m, y, id]);
+        reopenedDebts = 1;
       }
     }
 
-    console.log(`invoice ${id} unclosed by user ${req.user?.id}: removed ${removed} from office ${officeId}, reason: ${reason}`);
+    console.log(`invoice ${id} unclosed by user ${req.user?.id}: removed ${removed} from office ${officeId}, ${foreignAmount} from collector receipts, reason: ${reason}`);
 
     res.json({
       success: true,
       invoice_id: id,
       removed,
+      removed_collector: foreignAmount,
       receipts_deleted: toNum(officeReceipts?.count),
+      reopened_debts: reopenedDebts,
       total,
       paid: 0,
       remaining: total,

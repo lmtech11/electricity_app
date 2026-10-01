@@ -109,7 +109,13 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
   try {
     const db = getDb();
     const subId = Number(req.params.subscriberId);
-    const debts = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 ORDER BY id DESC', [subId]);
+    // A debt tied to an invoice is just that invoice's unpaid remainder, which the invoice screen
+    // already shows. Listing it here as well made the customer look two months behind on a bill
+    // they were only part way through paying.
+    const debts = db.all(
+      'SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL ORDER BY id DESC',
+      [subId]
+    );
     const total = debts.reduce((sum, d) => sum + d.amount, 0);
     const paidRow = db.get('SELECT COALESCE(SUM(amount), 0) as paid FROM debt_settlements WHERE subscriber_id = ?', [subId]);
     const paid = paidRow ? Number(paidRow.paid) : 0;
@@ -126,7 +132,9 @@ router.post('/subscriber/:subscriberId/settle', auth, (req, res) => {
     const priorSettle = replayOf(clientOpId);
     if (priorSettle) return res.json({ ...priorSettle, already_exists: true });
 
-    const openDebts = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 ORDER BY original_year, original_month, id', [subId]);
+    const openDebts = db.all(
+      `SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL
+       ORDER BY original_year, original_month, id`, [subId]);
     if (openDebts.length === 0) return res.json({ message: 'لا توجد ديون مستحقة', paid: 0, total: 0, remaining: 0 });
 
     const total = openDebts.reduce((sum, d) => sum + Number(d.amount), 0);
