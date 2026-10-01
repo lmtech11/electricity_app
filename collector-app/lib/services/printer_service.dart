@@ -241,6 +241,7 @@ class PrinterService {
     required double combinedDue,
     required double paidAmount,
     required double remainingTotal,
+    List<({double amount, int originalMonth})> debtLines = const [],
   }) async {
     try {
       final connected = await PrintBluetoothThermal.connectionStatus;
@@ -269,6 +270,7 @@ class PrinterService {
         debtTotal: debtTotal,
         installValue: installValue,
         combinedDue: combinedDue,
+        debtLines: debtLines,
       );
       final widget = _buildReceiptWidget(data, _printWidth);
       return await _captureAndPrint(widget);
@@ -626,11 +628,22 @@ const Divider(thickness: 2),
             _amountBlock('المجموع', data.amountDue + data.discount, data.exchangeRate),
             line('الخصم', '-\$${data.discount.toStringAsFixed(2)}'),
             _amountBlock('المجموع بعد الخصم', data.amountDue, data.exchangeRate),
-          ] else
+          ] else if (data.combinedDue > 0.005)
+            // Combined receipts name the two parts, so the customer can see the invoice and the
+            // old debt separately instead of one figure. The label change is confined to this
+            // case: a plain invoice receipt keeps "المجموع" as before.
+            _amountBlock('المبلغ المستحق (فاتورة ${data.month})', data.amountDue, data.exchangeRate)
+          else
             _amountBlock('المجموع', data.amountDue, data.exchangeRate),
-          if (data.debtTotal > 0.005) _amountBlock('الديون', data.debtTotal, data.exchangeRate),
+          if (data.debtTotal > 0.005) ...[
+            _amountBlock('دين قديم', data.debtTotal, data.exchangeRate),
+            // One line per period when the server told us which months were cleared, so a customer
+            // paying several old bills can see each one. Falls back to the single figure above.
+            for (final d in data.debtLines)
+              _amountBlock('دين قديم ${_monthName(d.originalMonth)}', d.amount, data.exchangeRate),
+          ],
           if (data.installValue > 0.005) _amountBlock('التركيب', data.installValue, data.exchangeRate),
-          if (data.combinedDue > 0.005) _amountBlock('الإجمالي', data.combinedDue, data.exchangeRate),
+          if (data.combinedDue > 0.005) _amountBlock('المجموع', data.combinedDue, data.exchangeRate),
           _amountBlock('المدفوع', data.paid, data.exchangeRate),
           if (data.remaining > 0.01) _amountBlock('المتبقي (دين جديد)', data.remaining, data.exchangeRate),
           ],
@@ -801,6 +814,10 @@ class _ReceiptData {
   final double installValue;
   final double combinedDue;
 
+  /// The old debts taken at the same time, one entry per period, so the receipt can itemise them
+  /// rather than showing a single unexplained "old debt" figure.
+  final List<({double amount, int originalMonth})> debtLines;
+
   double get finalTotal => amountDue + previousDebt;
 
   _ReceiptData({
@@ -827,5 +844,6 @@ class _ReceiptData {
     this.debtPaid = 0,
     this.installValue = 0,
     this.combinedDue = 0,
+    this.debtLines = const [],
   });
 }

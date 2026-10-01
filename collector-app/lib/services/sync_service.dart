@@ -228,6 +228,15 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         ));
   }
 
+  /// True when the last op the server actually saw was refused, as opposed to never reaching it.
+  ///
+  /// [submitPayment] returns null both when the op is queued for later and when the server
+  /// rejected it, which used to let the collect screen treat a refusal as a queued payment and
+  /// print a receipt for money that was never taken. Callers must check this to tell the two
+  /// apart; it is reset on every attempt.
+  bool _lastOpRejected = false;
+  bool get lastOperationRejected => _lastOpRejected;
+
   /// Sends a single queued op. Returns the server payload on success, or null when the op could
   /// not be delivered yet (still offline / auth error) and therefore remains queued. A
   /// permanently rejected op is quarantined so the drain stops retrying it forever.
@@ -237,6 +246,8 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
   ) async {
     final ops = await LocalDb.instance.pendingOps();
     final op = ops.firstWhere((o) => o['op_id'] == opId, orElse: () => <String, dynamic>{});
+    // Cleared before any early return, so a previous rejection is never mistaken for this one's.
+    _lastOpRejected = false;
     if (op.isEmpty) return const {};
     final p = jsonDecode(op['payload'] as String) as Map<String, dynamic>;
     p['__op_id'] = opId;
@@ -248,9 +259,13 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
       if (res is Map) return res.cast<String, dynamic>();
       return const {};
     } on NetworkException {
+      // Never reached the server: still queued, so this is not a rejection.
+      _lastOpRejected = false;
       await _refreshCounts();
       return null;
     } on ApiException catch (e) {
+      // The server refused it. Nothing was collected, so callers must not treat it as paid.
+      _lastOpRejected = true;
       if (e.isAuthError) {
         _lastError = 'انتهت صلاحية الجلسة - سجل الدخول مرة أخرى';
       } else {

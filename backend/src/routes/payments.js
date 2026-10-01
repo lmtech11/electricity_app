@@ -67,29 +67,40 @@ router.post('/collect', auth, (req, res) => {
       const m = invoice.month;
       const y = invoice.year;
       if (newRemaining > 0) {
-        const existingDebt = db.get(
-          'SELECT id, amount FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
-          [subscriber_id, m, y]
+        // Prefer the debt this very invoice raised. Only fall back to a period match when there is
+        // none, and even then only adopt an unlinked debt -- one belonging to a different invoice
+        // must keep its own identity or it would be overwritten by this invoice's remainder.
+        const ownDebt = db.get(
+          'SELECT id, amount, invoice_id FROM debts WHERE invoice_id = ? AND settled = 0',
+          [invoice_id]
         );
-        if (existingDebt) {
-          db.run('UPDATE debts SET amount = ? WHERE id = ?', [newRemaining, existingDebt.id]);
+        const periodDebt = ownDebt ? null : db.get(
+          'SELECT id, amount, invoice_id FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0 AND (invoice_id IS NULL OR invoice_id = ?)',
+          [subscriber_id, m, y, invoice_id]
+        );
+        if (ownDebt) {
+          db.run('UPDATE debts SET amount = ? WHERE id = ?', [newRemaining, ownDebt.id]);
+        } else if (periodDebt) {
+          // Adopt it, so from now on it is unambiguously this invoice's remainder.
+          db.run('UPDATE debts SET amount = ?, invoice_id = ? WHERE id = ?', [newRemaining, invoice_id, periodDebt.id]);
         } else {
           db.insert(
-            'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
-            [subscriber_id, newRemaining, m, y]
+            'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id) VALUES (?, ?, 0, ?, ?, ?)',
+            [subscriber_id, newRemaining, m, y, invoice_id]
           );
         }
       } else {
-        db.run(
-          'UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
-          [subscriber_id, m, y]
-        );
+        // Only this invoice's own remainder is settled by paying the invoice. An old debt that
+        // happens to fall in the same month is a separate, still-collectable amount: it used to be
+        // wiped here with no money taken, which made it permanently uncollectable.
+        db.run('UPDATE debts SET settled = 1 WHERE invoice_id = ? AND settled = 0', [invoice_id]);
       }
       remaining -= payToInvoice;
     }
 
     // 2) Pay old debts (oldest first, partial handling like debts settle)
     let debtPaid = 0;
+    const paidDebts = [];
     if (remaining > 0 && dueDebt > 0) {
       const currentOpen = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 ORDER BY original_year, original_month, id', [subscriber_id]);
       let toPay = remaining;
@@ -99,6 +110,14 @@ router.post('/collect', auth, (req, res) => {
         const pay = Math.min(toPay, debtAmount);
         toPay -= pay;
         debtPaid += pay;
+        // Kept per debt so the receipt can print one line per period rather than a single
+        // "old debt" figure, and so the admin's collector view shows the same split.
+        paidDebts.push({
+          amount: pay,
+          original_month: debt.original_month,
+          original_year: debt.original_year,
+          fully_paid: pay >= debtAmount - 0.005,
+        });
         if (pay >= debtAmount - 0.005) {
           db.insert("INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at) VALUES (?, ?, ?, datetime('now', '+3 hours'))", [debt.id, subscriber_id, debtAmount]);
           db.run('UPDATE debts SET settled = 1 WHERE id = ?', [debt.id]);
@@ -125,6 +144,25 @@ router.post('/collect', auth, (req, res) => {
     }
 
     const debtRemaining = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as t FROM debts WHERE subscriber_id = ? AND settled = 0', [subscriber_id]).t);
+
+    // The receipt needs to show what the money was for, line by line, not as one blended number:
+    // the current invoice, the old debts taken at the same time, and the total of the two. Each old
+    // debt carries its own period, recorded as it is paid, so the customer can see which month each
+    // one belongs to.
+    const breakdown = {
+      invoice_due: dueInvoice,
+      invoice_paid: toNum(payToInvoice),
+      invoice_remaining: toNum(db.get('SELECT remaining FROM invoices WHERE id = ?', [invoice_id]).remaining),
+      debt_due_before: dueDebt,
+      debt_paid: toNum(debtPaid),
+      debt_remaining: debtRemaining,
+      install_due: dueInstall,
+      install_paid: toNum(installPaid),
+      total_due: totalDue,
+      total_paid: amountNum,
+      remaining_total: Math.max(0, totalDue - amountNum),
+      debt_lines: paidDebts,
+    };
     const installPaidFinal = toNum(db.get('SELECT installation_paid FROM subscribers WHERE id = ?', [subscriber_id]).installation_paid) === 1;
 
     // Credit the money to whoever closed this receipt, not to whoever took the reading.
@@ -134,6 +172,10 @@ router.post('/collect', auth, (req, res) => {
       collectorId: accountIdFor(db, req.user),
       amount: amountNum,
       source: req.user.role === 'admin' ? 'admin' : 'collector',
+      // Split the receipt so both the printout and the admin's collector page can say what each
+      // part paid for. The install value counts as neither the invoice nor an old debt.
+      invoiceAmount: payToInvoice,
+      debtAmount: debtPaid,
     });
 
     const updated = db.get(
@@ -155,6 +197,7 @@ router.post('/collect', auth, (req, res) => {
       total_due: totalDue,
       total_paid: amountNum,
       remaining_total: Math.max(0, totalDue - amountNum),
+      breakdown,
     };
     rememberOp(client_op_id, 'payments_collect', req.user.id, collectResult);
     res.json(collectResult);
@@ -208,29 +251,36 @@ router.post('/', auth, (req, res) => {
       collectorId: accountIdFor(db, req.user),
       amount: amountNum,
       source: req.user.role === 'admin' ? 'admin' : 'collector',
+      // This route settles the invoice only; old debts are handled by the combined route above.
+      invoiceAmount: amountNum,
+      debtAmount: 0,
     });
 
     const m = month || invoice.month || new Date().getMonth() + 1;
     const y = year || invoice.year || new Date().getFullYear();
 
     if (newRemaining > 0) {
-      const existingDebt = db.get(
-        'SELECT id, amount FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
-        [subscriber_id, m, y]
+      // Same rule as the combined /collect route: track the debt by its invoice, not by period, so
+      // an unrelated old debt in the same month is never overwritten or wiped here either.
+      const ownDebt = db.get(
+        'SELECT id, amount FROM debts WHERE invoice_id = ? AND settled = 0', [invoice_id]
       );
-      if (existingDebt) {
-        db.run('UPDATE debts SET amount = ? WHERE id = ?', [newRemaining, existingDebt.id]);
+      const periodDebt = ownDebt ? null : db.get(
+        'SELECT id, amount FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0 AND (invoice_id IS NULL OR invoice_id = ?)',
+        [subscriber_id, m, y, invoice_id]
+      );
+      if (ownDebt) {
+        db.run('UPDATE debts SET amount = ? WHERE id = ?', [newRemaining, ownDebt.id]);
+      } else if (periodDebt) {
+        db.run('UPDATE debts SET amount = ?, invoice_id = ? WHERE id = ?', [newRemaining, invoice_id, periodDebt.id]);
       } else {
         db.insert(
-          'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
-          [subscriber_id, newRemaining, m, y]
+          'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id) VALUES (?, ?, 0, ?, ?, ?)',
+          [subscriber_id, newRemaining, m, y, invoice_id]
         );
       }
     } else {
-      db.run(
-        'UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
-        [subscriber_id, m, y]
-      );
+      db.run('UPDATE debts SET settled = 1 WHERE invoice_id = ? AND settled = 0', [invoice_id]);
     }
 
     const updated = db.get(

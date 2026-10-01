@@ -68,6 +68,9 @@ class _CollectScreenState extends State<CollectScreen> {
   double _paidAtPayment = 0;
   double _remainingAtPayment = 0;
 
+  // Which old debts each receipt covered, so the printout can itemise "دين قديم" by month.
+  List<({double amount, int originalMonth})> _debtLinesAtPayment = const [];
+
   double get _invoiceRemaining => _invoiceExists ? (_total - _paidAmount()).clamp(0, _total).toDouble() : 0;
   double get _installDue => (!_installPaid && _installValue > 0) ? _installValue : 0;
   bool get _hasExtraDue => _invoiceExists && (_totalDebt > 0 || _installDue > 0);
@@ -312,7 +315,10 @@ class _CollectScreenState extends State<CollectScreen> {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ المدفوع لا يمكن أن يكون أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
       return;
     }
-    setState(() => _saving = true);
+    setState(() {
+      _saving = true;
+      _paymentError = null;
+    });
     try {
       if (_hasExtraDue) {
         final debtDue = _totalDebt;
@@ -320,6 +326,22 @@ class _CollectScreenState extends State<CollectScreen> {
         final dueAtPayment = _combinedDue;
         final result = await SyncService.instance.submitCollectPayment(widget.subscriber.id, _invoice!['id'], amount);
         if (!mounted) return;
+        if (result == null && SyncService.instance.lastOperationRejected) {
+          // The server refused it, so no money changed hands. Showing this as paid would produce a
+          // receipt for a payment that was never recorded.
+          final reason = SyncService.instance.lastError ?? 'تعذر تسجيل الدفع على الخادم';
+          setState(() {
+            _saving = false;
+            _paid = false;
+            _queued = false;
+            _paymentError = reason;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(reason),
+            backgroundColor: Colors.red,
+          ));
+          return;
+        }
         if (result == null) {
           // Queued offline: reflect the payment locally so the collector can move on.
           final invoicePart = min(amount, _invoiceRemaining);
@@ -346,6 +368,18 @@ class _CollectScreenState extends State<CollectScreen> {
         }
         final invoice = result['invoice'] as Map<String, dynamic>?;
         final debtRemaining = (result['debt_remaining'] as num?)?.toDouble() ?? 0;
+        // The server itemises the old debts it cleared, so the receipt can show each month.
+        final debtLines = ((result['breakdown'] as Map<String, dynamic>?)?['debt_lines']
+                as List<dynamic>?)
+            ?.map((e) {
+              final m = e as Map<String, dynamic>;
+              return (
+                amount: (m['amount'] as num).toDouble(),
+                originalMonth: (m['original_month'] as num).toInt(),
+              );
+            })
+            .toList() ??
+            const <({double amount, int originalMonth})>[];
         setState(() {
           _usedCombined = true;
           _debtAtPayment = debtDue;
@@ -353,6 +387,7 @@ class _CollectScreenState extends State<CollectScreen> {
           _combinedDueAtPayment = dueAtPayment;
           _remainingAtPayment = (result['remaining_total'] as num?)?.toDouble() ?? 0;
           _paidAtPayment = (result['total_paid'] as num?)?.toDouble() ?? amount;
+          _debtLinesAtPayment = debtLines;
           if (invoice != null) {
             _invoice = invoice;
             _total = (invoice['total'] as num).toDouble();
@@ -369,6 +404,20 @@ class _CollectScreenState extends State<CollectScreen> {
       } else {
         final result = await SyncService.instance.submitPayment(_invoice!['id'], widget.subscriber.id, amount);
         if (!mounted) return;
+        if (result == null && SyncService.instance.lastOperationRejected) {
+          // Refused by the server: nothing was collected, so do not present it as paid.
+          final reason = SyncService.instance.lastError ?? 'تعذر تسجيل الدفع على الخادم';
+          setState(() {
+            _paid = false;
+            _queued = false;
+            _paymentError = reason;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(reason),
+            backgroundColor: Colors.red,
+          ));
+          return;
+        }
         if (result == null) {
           setState(() {
             _paid = true;
@@ -850,6 +899,7 @@ class _CollectScreenState extends State<CollectScreen> {
                 combinedDue: _combinedForReceipt,
                 paidAmount: _paidAtPayment,
                 remainingTotal: _remainingForReceipt,
+                debtLines: _debtLinesAtPayment,
               )
             : await printer.printReceipt(toPrint, widget.subscriber, exchangeRate: _exchangeRate);
         if (!ok && mounted) {

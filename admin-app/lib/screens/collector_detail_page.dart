@@ -63,6 +63,22 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
     ));
   }
 
+  /// The invoice / old-debt / total lines for one receipt, worded as on the customer's receipt.
+  /// Empty for a receipt that paid one thing only, so nothing extra is shown then.
+  List<String> _receiptBreakdown(Map<String, dynamic> r) {
+    double n(String k) => ((r[k] as num?) ?? 0).toDouble();
+    final invoice = n('invoice_paid');
+    final debt = n('debt_paid');
+    final total = n('amount');
+    // Only worth itemising when the money covered more than the invoice.
+    if (debt <= 0.005 || invoice + debt <= 0.005) return const [];
+    return [
+      'المبلغ المستحق (فاتورة): \$${invoice.toStringAsFixed(2)}',
+      'دين قديم: \$${debt.toStringAsFixed(2)}',
+      'المجموع: \$${total.toStringAsFixed(2)}',
+    ];
+  }
+
   Widget _buildContent() {
     final stats = _stats;
     return ListView(padding: const EdgeInsets.all(16), children: [
@@ -131,6 +147,15 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
             if ((r['note'] ?? '') != '') Padding(
               padding: const EdgeInsets.only(top: 2),
               child: Text(r['note'].toString(), style: const TextStyle(fontSize: 11, color: Colors.black54, fontStyle: FontStyle.italic)),
+            ),
+            // The same split the customer sees on the printed receipt, so the office can tell
+            // what each collection covered without opening the invoice.
+            if (_receiptBreakdown(r).isNotEmpty) Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: _receiptBreakdown(r).map((l) => Text(l, style: const TextStyle(fontSize: 11, color: Colors.black54))).toList(),
+              ),
             ),
           ],
         )))),

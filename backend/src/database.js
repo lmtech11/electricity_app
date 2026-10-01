@@ -122,6 +122,11 @@ async function initDatabase() {
       original_month INTEGER NOT NULL,
       original_year INTEGER NOT NULL,
       parent_debt_id INTEGER REFERENCES debts(id),
+      -- The invoice this debt was raised from, when there was one. Without it a debt could only
+      -- be tied to a period, and a debt that merely shared a month with an invoice was impossible
+      -- to tell apart from that invoice's own remainder -- paying the invoice silently marked such
+      -- a debt settled without collecting it.
+      invoice_id INTEGER REFERENCES invoices(id),
       created_at TEXT DEFAULT (datetime('now','localtime'))
     );
     CREATE TABLE IF NOT EXISTS debt_settlements (
@@ -158,11 +163,18 @@ async function initDatabase() {
       amount REAL NOT NULL,
       source TEXT DEFAULT 'collector',
       note TEXT,
-      paid_at TEXT DEFAULT (datetime('now','localtime'))
+      paid_at TEXT DEFAULT (datetime('now','localtime')),
+      invoice_amount REAL DEFAULT 0,
+      debt_amount REAL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_receipt_payments_collector ON receipt_payments(collector_id);
     CREATE INDEX IF NOT EXISTS idx_receipt_payments_invoice ON receipt_payments(invoice_id);
   `);
+
+  // One receipt can cover the current invoice and old debts at once, so each part is stored
+  // beside the total. Existing rows keep 0 and read as all-invoice.
+  try { dbModule.run('ALTER TABLE receipt_payments ADD COLUMN invoice_amount REAL DEFAULT 0'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE receipt_payments ADD COLUMN debt_amount REAL DEFAULT 0'); } catch(e) {}
 
   try { dbModule.run('ALTER TABLE users ADD COLUMN zone TEXT'); } catch(e) {}
   // The office ("المكتب") is modelled as a collector account so that receipts closed by the
@@ -186,6 +198,10 @@ async function initDatabase() {
   try { dbModule.run("ALTER TABLE users ADD COLUMN neighborhood TEXT DEFAULT ''"); } catch(e) {}
   try { dbModule.run("UPDATE users SET neighborhood = '' WHERE neighborhood IS NULL"); } catch(e) {}
   try { dbModule.run('ALTER TABLE subscribers ADD COLUMN zone_id INTEGER REFERENCES zones(id)'); } catch(e) {}
+  // Ties a debt to the invoice that raised it. Existing rows stay NULL, which is the safe
+  // direction: an unlinked debt is treated as a genuine old debt that an invoice payment must not
+  // touch, rather than as remainder that is safe to wipe.
+  try { dbModule.run('ALTER TABLE debts ADD COLUMN invoice_id INTEGER REFERENCES invoices(id)'); } catch(e) {}
   // A zone row with a blank name is never a real zone. This migration used to treat the office
   // account's empty zone (users.zone = '') as a zone name, because '' passes "IS NOT NULL", and
   // inserted a nameless zone for it on the first boot after the office account was created. Drop

@@ -61,14 +61,30 @@ function accountIdFor(db, user) {
 /**
  * Records one closed receipt against an account. Safe to call with amount <= 0 (no-op).
  * `source` is 'collector', 'admin' or 'special'.
+ *
+ * A payment can cover the current invoice and old debts at once, so the two parts are stored
+ * side by side. That lets the receipt print "المبلغ المستحق / دين قديم / المجموع" and lets the
+ * admin's collector page show the same split per collection, instead of one number nobody can
+ * account for. Rows written before these columns existed leave them null and are treated as
+ * all-invoice.
  */
-function recordCollection(db, { invoiceId, subscriberId, collectorId, amount, source, note }) {
+function recordCollection(db, { invoiceId, subscriberId, collectorId, amount, source, note, invoiceAmount, debtAmount }) {
   const value = toNum(amount);
   if (value <= 0) return null;
   return db.insert(
-    `INSERT INTO receipt_payments (invoice_id, subscriber_id, collector_id, amount, source, note, paid_at)
-     VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'))`,
-    [invoiceId ?? null, subscriberId ?? null, collectorId ?? null, value, source || 'collector', note || null]
+    `INSERT INTO receipt_payments (invoice_id, subscriber_id, collector_id, amount, source, note, paid_at,
+                                    invoice_amount, debt_amount)
+     VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'), ?, ?)`,
+    [
+      invoiceId ?? null,
+      subscriberId ?? null,
+      collectorId ?? null,
+      value,
+      source || 'collector',
+      note || null,
+      toNum(invoiceAmount),
+      toNum(debtAmount),
+    ]
   );
 }
 

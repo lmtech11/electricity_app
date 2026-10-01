@@ -67,7 +67,13 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
     const receipts = db.all(
       `SELECT rp.id, rp.amount, rp.source, rp.note, rp.paid_at, rp.subscriber_id,
               s.name as subscriber_name, s.meter_number, r.month, r.year, r.date as reading_date,
-              i.invoice_number, i.total as amount_due, i.paid as amount_paid, i.status
+              i.invoice_number, i.total as amount_due, i.paid as amount_paid, i.status,
+              -- What this receipt paid for, split as it was collected. Rows from before the split
+              -- existed have no columns, so they read as all-invoice.
+              CASE WHEN rp.debt_amount IS NULL THEN rp.amount ELSE rp.invoice_amount END as invoice_paid,
+              COALESCE(rp.debt_amount, 0) as debt_paid,
+              CASE WHEN rp.debt_amount IS NULL THEN 0
+                   ELSE rp.amount - rp.invoice_amount - rp.debt_amount END as install_paid
        FROM receipt_payments rp
        JOIN subscribers s ON rp.subscriber_id = s.id
        LEFT JOIN invoices i ON rp.invoice_id = i.id
@@ -79,6 +85,13 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
     );
 
     const monthCollected = receipts.reduce((sum, r) => sum + toNum(r.amount), 0);
+
+    // What the collector actually took this month, which is what their own screen reports as
+    // collected. Split out because only some of it belongs to this month's billing.
+    const invoiceCollected = receipts
+      .filter(r => r.source !== 'debt')
+      .reduce((sum, r) => sum + toNum(r.amount), 0);
+    const debtCollected = monthCollected - invoiceCollected;
 
     const monthInvoices = db.get(
       `SELECT COALESCE(SUM(i.total), 0) as total
@@ -139,7 +152,11 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
       subscriberCount: zoneCount,
       readingCount: receipts.length,
       monthTotal: monthInvoices.total, monthCollected,
-      monthRemaining: monthInvoices.total - monthCollected, debtTotal,
+      // Only invoice money may be set against this month's billing. Letting a debt payment count
+      // here drove this figure negative -- a collector who cleared an old debt then appeared to
+      // have over-collected this month's bills, which is not what happened and reads as an error.
+      monthRemaining: Math.max(0, monthInvoices.total - invoiceCollected),
+      settledDebtIncome: debtCollected, debtTotal,
       openingBalance, collectedTotal, receivedTotal, balance,
       receipts, subscribers
     });

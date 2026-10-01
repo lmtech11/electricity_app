@@ -514,6 +514,207 @@ testCase('settling the same request twice does not take the money twice', async 
   assert.strictEqual(stats.body.collectedTotal, 60, 'a retried request must not credit the collector twice');
 });
 
+testCase('clearing an old debt does not offset this month\'s billing', async () => {
+  seed();
+  const db = getDb();
+  const subId = db.insert('INSERT INTO subscribers (name, zone, ampere, monthly_rate) VALUES (?, ?, 10, 0)', ['Nad', ZONE]);
+  makeDebt(subId, 60, 7, 2026);
+
+  // A current-month invoice the collector has NOT paid: 100 owed, 0 collected.
+  makeInvoice('Nad', ZONE, 9, 2);
+
+  await post(`/api/debts/subscriber/${subId}/settle`, { amount: 60 }, col1Token);
+  // Month 9 explicitly: the endpoint defaults to the current month, and these bills are for 9.
+  const stats = await get('/api/collectors-routes/collectors/2/stats?month=9&year=2026', adminToken);
+
+  assert.strictEqual(stats.body.monthTotal, 1250, 'the current bill is there');
+  assert.strictEqual(stats.body.monthRemaining, 1250, 'the full current bill is still outstanding');
+  assert.strictEqual(stats.body.collectedTotal, 60, 'but the cash is counted as collected');
+
+  // Debt income is dated by when the debt was paid off, not the period the debt came from, so it
+  // shows up in the month it was settled rather than back in month 9.
+  assert.strictEqual(stats.body.settledDebtIncome, 0, 'a debt paid today is not September income');
+  const thisMonth = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  assert.strictEqual(thisMonth.body.settledDebtIncome, 60, 'it is reported in the month it was taken');
+});
+
+testCase('paying part of this month\'s bill reduces what is still owed', async () => {
+  seed();
+  const { subId, invoiceId, total } = makeInvoice('Rae', ZONE, 9, 2);
+  await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total / 2 }, col1Token);
+  const stats = await get('/api/collectors-routes/collectors/2/stats?month=9&year=2026', adminToken);
+  assert.strictEqual(stats.body.monthRemaining, total / 2, 'invoice money does reduce the remainder');
+  assert.strictEqual(stats.body.settledDebtIncome, 0, 'and it is not reported as debt income');
+});
+
+testCase('paying an invoice never settles an old debt from the same month', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Rami', ZONE, 9, 2);
+  // An older debt that happens to carry the same month as the invoice. Nothing ties the two
+  // together, so it is a separate amount still owed.
+  const debtId = makeDebt(subId, 100, 9, 2026);
+
+  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+
+  const invoice = db.get('SELECT paid, remaining, status FROM invoices WHERE id = ?', [invoiceId]);
+  assert.strictEqual(invoice.status, 'paid', 'the invoice is paid');
+  assert.strictEqual(invoice.remaining, 0);
+
+  const debt = db.get('SELECT amount, settled FROM debts WHERE id = ?', [debtId]);
+  assert.strictEqual(debt.settled, 0, 'the old debt must stay open: no money was taken for it');
+  assert.strictEqual(debt.amount, 100, 'and keep its full amount');
+  assert.strictEqual(res.body.debt_remaining, 100, 'and still be reported as owed');
+});
+
+testCase('the whole combined amount clears both, when the customer actually pays it', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Sami', ZONE, 9, 2);
+  makeDebt(subId, 100, 9, 2026);
+  const combined = total + 100;
+
+  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: combined }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+
+  assert.strictEqual(db.get('SELECT status FROM invoices WHERE id = ?', [invoiceId]).status, 'paid');
+  assert.strictEqual(res.body.debt_remaining, 0, 'the old debt is genuinely collected this time');
+  // And it is recorded as collected, rather than merely flagged settled.
+  assert.strictEqual(res.body.debt_paid, 100, 'the money is attributed to the old debt');
+  assert.strictEqual(db.get('SELECT COUNT(*) as n FROM debt_settlements WHERE subscriber_id = ?', [subId]).n, 1,
+    'with a settlement row behind it');
+});
+
+testCase('an invoice pays off only the remainder it raised itself', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Sal', ZONE, 9, 2);
+
+  // Half paid: the unpaid half becomes a debt that belongs to this invoice.
+  await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total / 2 }, col1Token);
+  const own = db.get('SELECT id, amount, invoice_id FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]);
+  assert.ok(own, 'a debt was raised for the remainder');
+  assert.strictEqual(own.invoice_id, invoiceId, 'and it is tied to the invoice that raised it');
+  assert.strictEqual(own.amount, total / 2);
+
+  // Paying the rest must close the invoice and that debt, and nothing else.
+  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total / 2 }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  assert.strictEqual(db.get('SELECT status FROM invoices WHERE id = ?', [invoiceId]).status, 'paid');
+  assert.strictEqual(db.get('SELECT settled FROM debts WHERE id = ?', [own.id]).settled, 1,
+    'the debt this invoice raised is settled, because it was actually paid');
+  assert.strictEqual(res.body.debt_remaining, 0);
+});
+
+testCase('the receipt is told what each part of the money was for', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Salwa', ZONE, 9, 2);
+  makeDebt(subId, 100, 8, 2026);
+  makeDebt(subId, 50, 7, 2026);
+
+  const res = await post('/api/payments/collect',
+    { invoice_id: invoiceId, subscriber_id: subId, amount: total + 150 }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+
+  const b = res.body.breakdown;
+  assert.ok(b, 'a breakdown is returned for the receipt to print');
+  assert.strictEqual(b.invoice_due, total);
+  assert.strictEqual(b.invoice_paid, total);
+  assert.strictEqual(b.debt_due_before, 150);
+  assert.strictEqual(b.debt_paid, 150);
+  assert.strictEqual(b.total_due, total + 150);
+  assert.strictEqual(b.total_paid, total + 150);
+  assert.strictEqual(b.remaining_total, 0);
+  assert.strictEqual(b.debt_lines.length, 2, 'one line per old debt, so each shows its own month');
+
+  // Oldest debt is taken first.
+  assert.strictEqual(b.debt_lines[0].original_month, 7);
+  assert.strictEqual(b.debt_lines[0].amount, 50);
+  assert.strictEqual(b.debt_lines[1].original_month, 8);
+  assert.strictEqual(b.debt_lines[1].amount, 100);
+});
+
+testCase('a part payment still leaves the remainder as a new debt, as before', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Sami', ZONE, 9, 2);
+  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: 20 }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+
+  const invoice = db.get('SELECT paid, remaining, status FROM invoices WHERE id = ?', [invoiceId]);
+  assert.strictEqual(invoice.status, 'partial');
+  assert.strictEqual(invoice.remaining, total - 20);
+  assert.strictEqual(res.body.breakdown.remaining_total, total - 20,
+    'the receipt shows what is still owed under المتبقي');
+  assert.strictEqual(db.get('SELECT amount FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]).amount, total - 20);
+});
+
+testCase('an old debt left unlinked by an earlier version survives a full payment', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Mahmoud', ZONE, 9, 2);
+  // Exactly the reported case: the debt is NULL-linked because it predates the invoice link, and
+  // it carries the same month as the invoice. Nothing says they are the same amount.
+  db.run('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, 9, 2026)',
+    [subId, 114.8]);
+
+  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  assert.strictEqual(db.get('SELECT status FROM invoices WHERE id = ?', [invoiceId]).status, 'paid');
+  assert.strictEqual(db.get('SELECT amount FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]).amount, 114.8,
+    'the old debt keeps its amount: only the invoice was paid');
+  assert.strictEqual(res.body.debt_remaining, 114.8);
+});
+
+testCase('the remainder of a part-paid invoice is taken over, not duplicated', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Nabil', ZONE, 9, 2);
+
+  // Part pay, which raises the remainder as an unlinked debt the old way.
+  await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total / 2 }, col1Token);
+  assert.strictEqual(db.get('SELECT COUNT(*) as n FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]).n, 1);
+
+  // Paying the rest must take that debt over rather than leave it behind and add a second one, or
+  // the customer is billed for the same remainder twice.
+  await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total / 2 }, col1Token);
+  assert.strictEqual(db.get('SELECT status FROM invoices WHERE id = ?', [invoiceId]).status, 'paid');
+  const open = db.all('SELECT amount, invoice_id FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]);
+  assert.strictEqual(open.length, 0, 'the remainder is settled, with nothing left open and nothing duplicated');
+});
+
+testCase('the stored receipt records what each part of the payment paid for', async () => {
+  seed();
+  const db = getDb();
+  const { subId, invoiceId, total } = makeInvoice('Wael', ZONE, 9, 2);
+  makeDebt(subId, 100, 8, 2026);
+
+  const res = await post('/api/payments/collect',
+    { invoice_id: invoiceId, subscriber_id: subId, amount: total + 100 }, col1Token);
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+
+  // Without this split the ledger only holds one blended number, and neither the printed receipt
+  // nor the admin's collector page can show what the invoice part and the debt part were.
+  const receipt = db.get(
+    'SELECT id, amount, invoice_amount, debt_amount FROM receipt_payments WHERE subscriber_id = ? ORDER BY id DESC',
+    [subId]
+  );
+  assert.strictEqual(receipt.amount, total + 100, 'the total collected is preserved');
+  assert.strictEqual(receipt.invoice_amount, total, 'the invoice part is recorded');
+  assert.strictEqual(receipt.debt_amount, 100, 'the old-debt part is recorded');
+  assert.strictEqual(receipt.invoice_amount + receipt.debt_amount, receipt.amount);
+
+  // And the admin's collector page receives the same numbers.
+  const page = await get('/api/collectors-routes/collectors/2/stats?month=9&year=2026', adminToken);
+  assert.strictEqual(page.status, 200, JSON.stringify(page.body));
+  const shown = page.body.receipts.find(r => r.id === receipt.id);
+  assert.ok(shown, 'the receipt is listed under the collector');
+  assert.strictEqual(shown.invoice_paid, total);
+  assert.strictEqual(shown.debt_paid, 100);
+});
+
 testCase('money the office settles against a debt is booked to the office', async () => {
   seed();
   const db = getDb();
