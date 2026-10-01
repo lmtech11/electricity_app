@@ -222,7 +222,7 @@ router.post('/carry-over', auth, (req, res) => {
     const currentMonth = ln.getMonth() + 1;
     const currentYear = ln.getFullYear();
 
-    const openDebts = db.all('SELECT * FROM debts WHERE settled = 0');
+    const openDebts = db.all('SELECT * FROM debts WHERE settled = 0 AND invoice_id IS NULL');
     const grouped = {};
     openDebts.forEach(d => {
       const key = d.subscriber_id;

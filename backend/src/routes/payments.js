@@ -109,7 +109,7 @@ router.post('/collect', auth, (req, res) => {
     let debtPaid = 0;
     const paidDebts = [];
     if (remaining > 0 && dueDebt > 0) {
-      const currentOpen = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 ORDER BY original_year, original_month, id', [subscriber_id]);
+      const currentOpen = db.all('SELECT * FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL ORDER BY original_year, original_month, id', [subscriber_id]);
       let toPay = remaining;
       for (const debt of currentOpen) {
         if (toPay <= 0.005) break;
@@ -150,7 +150,10 @@ router.post('/collect', auth, (req, res) => {
       remaining -= installPaid;
     }
 
-    const debtRemaining = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as t FROM debts WHERE subscriber_id = ? AND settled = 0', [subscriber_id]).t);
+    // What is left to chase, so the receipt can show it. Invoice-linked debts are left out because
+    // they are an unpaid invoice's own remainder and the receipt already shows that as the balance
+    // on the invoice, which would otherwise print the same money twice.
+    const debtRemaining = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as t FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL', [subscriber_id]).t);
 
     // The receipt needs to show what the money was for, line by line, not as one blended number:
     // the current invoice, the old debts taken at the same time, and the total of the two. Each old

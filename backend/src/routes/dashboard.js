@@ -34,7 +34,9 @@ router.get('/stats', auth, (req, res) => {
       [prevMonth, prevYear]
     );
 
-    const openDebt = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE settled = 0").total;
+    // Invoice-linked debts are unpaid invoices' own remainders, which the dashboard already counts
+    // through those invoices. Adding them again would report the same arrears twice over.
+    const openDebt = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE settled = 0 AND invoice_id IS NULL").total;
 
     const mq = ('0' + queryMonth).slice(-2);
     const pq = ('0' + prevMonth).slice(-2);

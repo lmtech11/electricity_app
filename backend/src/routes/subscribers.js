@@ -206,7 +206,7 @@ function pricingZoneOf(zone) {
 const DEBT_JOIN = `
   LEFT JOIN (
     SELECT subscriber_id, COALESCE(SUM(amount), 0) AS total
-    FROM debts WHERE settled = 0 GROUP BY subscriber_id
+    FROM debts WHERE settled = 0 AND invoice_id IS NULL GROUP BY subscriber_id
   ) d ON d.subscriber_id = s.id`;
 
 const INJECT_KEYS = ['debtTotal', 'hasReadingThisMonth', 'x_rid'];
@@ -418,8 +418,12 @@ router.get('/:id', auth, (req, res) => {
 
     const readings = db.all('SELECT * FROM readings WHERE subscriber_id = ? ORDER BY id DESC', [sub.id]).map(castReading);
     const invoices = db.all(`SELECT i.*, r.month, r.year, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE i.subscriber_id = ? ORDER BY i.id DESC`, [sub.id]).map(castInvoice);
-    const debts = db.all('SELECT d.* FROM debts d WHERE d.subscriber_id = ? ORDER BY d.id DESC', [sub.id]).map(castDebt);
-    const debtTotal = toNum(db.get('SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0', [sub.id]).total);
+    // A debt tied to an invoice is that invoice's unpaid remainder, and the invoice below already
+    // carries it as `remaining`. Totalling the row as well made a part-paid bill read as two months
+    // of arrears on this screen, which is the figure the office chases the customer on.
+    const openDebtWhere = 'subscriber_id = ? AND settled = 0 AND invoice_id IS NULL';
+    const debts = db.all(`SELECT d.* FROM debts d WHERE d.subscriber_id = ? ORDER BY d.id DESC`, [sub.id]).map(castDebt);
+    const total_debt = toNum(db.get(`SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE ${openDebtWhere}`, [sub.id]).total);
 
     res.json({
       id: sub.id,
@@ -431,14 +435,14 @@ router.get('/:id', auth, (req, res) => {
       zone_name: zoneName,
       initial_reading: toNum(sub.initial_reading),
       monthly_rate: monthlyRateFromPricing,
-      total_debt: debtTotal,
+      total_debt,
       is_active: toNum(sub.is_active),
       installation_value: toNum(sub.installation_value),
       installation_paid: toNum(sub.installation_paid),
       readings,
       invoices,
       debts,
-      debtTotal,
+      debtTotal: total_debt,
     });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });

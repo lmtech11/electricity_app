@@ -224,7 +224,7 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
     const discount = db.get('SELECT COALESCE(SUM(amount), 0) as total_discount FROM discounts WHERE invoice_id = ?', [invoice.id]);
     invoice.discount = discount ? discount.total_discount : 0;
     invoice.original_amount = invoice.total + invoice.discount;
-    const prevDebt = db.get('SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0', [invoice.subscriber_id]);
+    const prevDebt = db.get('SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL', [invoice.subscriber_id]);
     invoice.previous_debt = prevDebt ? prevDebt.total : 0;
     res.json({ exists: true, invoice });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
@@ -259,7 +259,7 @@ router.get('/:id', auth, (req, res) => {
     invoice.original_amount = invoice.total + invoice.discount;
 
     const prevDebt = db.get(
-      'SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0',
+      'SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL',
       [invoice.subscriber_id]
     );
     invoice.previous_debt = prevDebt ? prevDebt.total : 0;
@@ -312,7 +312,7 @@ router.post('/', auth, (req, res) => {
     invoice.original_amount = invoice.total + invoice.discount;
 
     const prevDebt = db.get(
-      'SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0',
+      'SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL',
       [subscriber_id]
     );
     invoice.previous_debt = prevDebt ? prevDebt.total : 0;
