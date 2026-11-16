@@ -6,7 +6,6 @@ import 'package:print_bluetooth_thermal/print_bluetooth_thermal.dart';
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
 import 'package:screenshot/screenshot.dart';
 import 'package:image/image.dart' as img;
-import 'package:http/http.dart' as http;
 import '../models/subscriber.dart';
 import '../config/api_config.dart';
 import '../utils/bidi.dart';
@@ -782,7 +781,7 @@ Future<double> _getExchangeRate() async {
   }
   try {
     final token = await AuthService.getToken();
-    final res = await http.get(
+    final res = await authHttp.get(
       Uri.parse('${ApiConfig.baseUrl}/api/exchange-rate'),
       headers: {'Authorization': 'Bearer $token'},
     );

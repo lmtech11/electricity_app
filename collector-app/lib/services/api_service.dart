@@ -57,7 +57,7 @@ class ApiService {
   static Future<List<dynamic>> getZoneSubscribers(String zone) => _guard(() async {
         final url = ApiConfig.zoneSubscribersUrl(zone);
         print('GET: $url');
-        final res = await http.get(Uri.parse(url), headers: await _headers());
+        final res = await authHttp.get(Uri.parse(url), headers: await _headers());
         if (res.statusCode == 200) {
           try {
             return jsonDecode(res.body) as List<dynamic>;
@@ -92,7 +92,7 @@ class ApiService {
   static Future<Map<String, dynamic>> getSubscriberDetail(int id) async {
     final url = ApiConfig.subscriberUrl(id);
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
@@ -108,7 +108,7 @@ class ApiService {
   static Future<Map<String, dynamic>> updateSubscriberPhone(int subscriberId, String phone) => _guard(() async {
     final url = ApiConfig.subscriberPhoneUrl(subscriberId);
     print('PUT: $url');
-    final res = await http.put(
+    final res = await authHttp.put(
       Uri.parse(url),
       headers: await _headers(),
       body: jsonEncode({'phone': phone.trim()}),
@@ -143,7 +143,7 @@ class ApiService {
     if (date != null) request.fields['date'] = date;
     if (clientOpId != null) request.fields['client_op_id'] = clientOpId;
     if (photo != null) request.files.add(await http.MultipartFile.fromPath('photo', photo.path));
-    final streamed = await request.send();
+    final streamed = await authHttp.send(request);
     final res = await http.Response.fromStream(streamed);
     if (res.statusCode == 200) {
       try {
@@ -160,7 +160,7 @@ class ApiService {
   static Future<Map<String, dynamic>> createInvoice(int readingId, int subscriberId, double total) async {
     final url = ApiConfig.invoicesUrl;
     print('POST: $url');
-    final res = await http.post(Uri.parse(url),
+    final res = await authHttp.post(Uri.parse(url),
       headers: await _headers(), body: jsonEncode({'reading_id': readingId, 'subscriber_id': subscriberId, 'total': total}));
     if (res.statusCode == 200) {
       try {
@@ -177,7 +177,7 @@ class ApiService {
   static Future<Map<String, dynamic>> getInvoice(int invoiceId) async {
     final url = ApiConfig.invoiceUrl(invoiceId);
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
@@ -193,7 +193,7 @@ class ApiService {
   static Future<Map<String, dynamic>> getInvoiceForSubscriber(int subscriberId, int month, int year) async {
     final url = ApiConfig.invoiceCheckUrl(subscriberId);
     print('GET: $url?month=$month&year=$year');
-    final res = await http.get(
+    final res = await authHttp.get(
       Uri.parse(url).replace(queryParameters: {'month': month.toString(), 'year': year.toString()}),
       headers: await _headers(),
     );
@@ -212,7 +212,7 @@ class ApiService {
   static Future<List<dynamic>> getPricing(String zone) async {
     final url = ApiConfig.pricingUrl(zone);
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     print('Pricing API status code: ${res.statusCode}');
     print('Pricing API raw response: ${res.body}');
     if (res.statusCode == 200) {
@@ -230,7 +230,7 @@ class ApiService {
   static Future<Map<String, dynamic>> markPrinted(int invoiceId) async {
     final url = ApiConfig.markPrintedUrl(invoiceId);
     print('POST: $url');
-    final res = await http.post(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.post(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
@@ -249,7 +249,7 @@ class ApiService {
   static Future<Map<String, dynamic>> getSubscriberDebts(int subscriberId) async {
     final url = ApiConfig.subscriberDebtsUrl(subscriberId);
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body) as Map<String, dynamic>;
@@ -265,7 +265,7 @@ class ApiService {
   static Future<void> settleDebt(int debtId) async {
     final url = ApiConfig.settleDebtUrl(debtId);
     print('POST: $url');
-    final res = await http.post(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.post(Uri.parse(url), headers: await _headers());
     if (res.statusCode != 200) {
       print('خطأ ${res.statusCode}: ${res.body}');
       throw Exception(_extractError(res.body));
@@ -275,7 +275,7 @@ class ApiService {
   static Future<Map<String, dynamic>> settleSubscriberDebts(int subscriberId, double amount, {String? clientOpId}) => _guard(() async {
     final url = '${ApiConfig.baseUrl}/api/debts/subscriber/$subscriberId/settle';
     print('POST: $url amount=$amount');
-    final res = await http.post(
+    final res = await authHttp.post(
       Uri.parse(url),
       headers: await _headers(),
       body: jsonEncode({'amount': amount, if (clientOpId != null) 'client_op_id': clientOpId}),
@@ -298,7 +298,7 @@ class ApiService {
     }
     final url = ApiConfig.exchangeRateUrl;
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       final data = jsonDecode(res.body);
       _cachedRate = (data['rate'] as num).toDouble();
@@ -311,7 +311,7 @@ class ApiService {
   static Future<Map<String, dynamic>> recordPayment(int invoiceId, int subscriberId, double amount, {String? clientOpId}) => _guard(() async {
     final url = ApiConfig.paymentsUrl;
     print('POST: $url');
-    final res = await http.post(Uri.parse(url),
+    final res = await authHttp.post(Uri.parse(url),
       headers: await _headers(),
       body: jsonEncode({
         'invoice_id': invoiceId,
@@ -336,7 +336,7 @@ class ApiService {
   static Future<Map<String, dynamic>> collectPayment(int subscriberId, int invoiceId, double amount, {String? clientOpId}) => _guard(() async {
     final url = ApiConfig.collectPaymentUrl;
     print('POST: $url subscriberId=$subscriberId invoiceId=$invoiceId amount=$amount');
-    final res = await http.post(
+    final res = await authHttp.post(
       Uri.parse(url),
       headers: await _headers(),
       body: jsonEncode({
@@ -367,7 +367,7 @@ class ApiService {
     // wants the مجمد section, so the two tabs cannot drift apart.
     if (frozen != null && frozen) url += '&frozen=true';
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
@@ -386,7 +386,7 @@ class ApiService {
       url += '?neighborhood=${Uri.encodeComponent(neighborhood)}';
     }
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
@@ -402,7 +402,7 @@ class ApiService {
   static Future<Map<String, dynamic>> submitAnnualReading(int id, Map<String, dynamic> data) => _guard(() async {
     final url = ApiConfig.annualSubscriberReadUrl(id);
     print('POST: $url');
-    final res = await http.post(
+    final res = await authHttp.post(
       Uri.parse(url),
       headers: await _headers(),
       body: jsonEncode(data),
@@ -422,7 +422,7 @@ class ApiService {
   static Future<List<dynamic>> getAnnualReadings(int id) async {
     final url = ApiConfig.annualSubscriberReadingsUrl(id);
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
@@ -438,7 +438,7 @@ class ApiService {
   static Future<Map<String, dynamic>> collectAnnualPayment(int id, Map<String, dynamic> data) => _guard(() async {
     final url = ApiConfig.annualSubscriberCollectUrl(id);
     print('POST: $url');
-    final res = await http.post(
+    final res = await authHttp.post(
       Uri.parse(url),
       headers: await _headers(),
       body: jsonEncode(data),
@@ -458,7 +458,7 @@ class ApiService {
   static Future<List<dynamic>> getAnnualSubscriberHistory(int id) async {
     final url = ApiConfig.annualSubscriberHistoryUrl(id);
     print('GET: $url');
-    final res = await http.get(Uri.parse(url), headers: await _headers());
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers());
     if (res.statusCode == 200) {
       try {
         return jsonDecode(res.body);
