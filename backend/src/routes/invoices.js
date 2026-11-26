@@ -3,7 +3,10 @@ const { getDb } = require('../database');
 const { auth, adminOnly } = require('../middleware/auth');
 const { getOfficeId, recordCollection, toNum } = require('../lib/collections');
 const { normalizeReadingDate } = require('../utils/date');
+const { billingPeriod } = require('../utils/period');
 const { findPricing } = require('../lib/pricing');
+const { resolvePeriod, notFrozenSql } = require('../lib/freeze');
+const { round2, asStored } = require('../utils/money');
 
 const router = express.Router();
 
@@ -21,13 +24,14 @@ function supersedeNormalInvoices(db, readingId, subscriberId, month, year, speci
   for (const n of normals) {
     db.run('UPDATE invoices SET superseded_by = ? WHERE id = ?', [specialInvoiceId, n.id]);
   }
-  // The period is now billed privately, so the open debt a collector would have chased goes with
-  // it. The special invoice carries the client's outstanding amount instead, and that is the
-  // admin's business, not a collector's.
-  db.run(
-    'UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
-    [subscriberId, month, year]
-  );
+// The period is now billed privately, so the open debt this bill raised goes with it. The special
+    // invoice carries the client's outstanding amount instead, and that is the admin's business, not
+    // a collector's. Only the superseded bills' own remainders are settled: a debt that merely
+    // shares the month is somebody else's money and stays collectable.
+    for (const n of normals) {
+      db.run('UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND invoice_id = ? AND settled = 0',
+        [subscriberId, n.id]);
+    }
   return normals.map(n => n.id);
 }
 
@@ -86,7 +90,7 @@ function attachRatesToAll(db, invoices) {
 router.get('/', auth, (req, res) => {
   try {
     const db = getDb();
-    const { month, year, collector_id, status, subscriber_id, zone, neighborhood, issued, superseded } = req.query;
+    const { month, year, collector_id, collected_by, status, subscriber_id, zone, neighborhood, issued, superseded } = req.query;
     let where = ' WHERE 1=1';
     let summaryWhere = ' WHERE 1=1';
     const params = [];
@@ -109,12 +113,26 @@ router.get('/', auth, (req, res) => {
       // invoice. Admins keep full visibility through the فواتير خاصة tab and this list.
       where += ' AND COALESCE(i.is_special, 0) = 0';
       summaryWhere += ' AND COALESCE(i.is_special, 0) = 0';
+      // Nothing is left to collect on a bill whose whole amount moved to the client's debts, and the
+      // collector is asking for that money as دين سابق now.
+      const notAllCarried = ' AND NOT (COALESCE(i.carried_amount, 0) > 0 AND COALESCE(i.paid, 0) = 0)';
+      where += notAllCarried;
+      summaryWhere += notAllCarried;
     } else if (issued === '0' || issued === '1') {
       add(' AND i.issued = ?', issued);
     }
     if (month) add(' AND r.month = ?', month);
     if (year) add(' AND r.year = ?', year);
+    // collector_id is the meter reader (readings.collector_id). collected_by is the account that
+    // actually took the money (receipt_payments.collector_id). They are different people whenever
+    // one collector reads and another collects, so the list is filtered on the collector's own
+    // receipts: picking a name must answer "what did this collector collect", not "what did he read".
     if (collector_id) add(' AND r.collector_id = ?', collector_id);
+    if (collected_by) {
+      const clause = ' AND EXISTS (SELECT 1 FROM receipt_payments rp WHERE rp.invoice_id = i.id AND rp.collector_id = ?)';
+      where += clause; params.push(collected_by);
+      summaryWhere += clause; summaryParams.push(collected_by);
+    }
     if (subscriber_id) add(' AND i.subscriber_id = ?', subscriber_id);
     if (zone) add(' AND s.zone = ?', zone);
     if (neighborhood) {
@@ -137,10 +155,26 @@ router.get('/', auth, (req, res) => {
     const from = ' FROM invoices i JOIN subscribers s ON i.subscriber_id = s.id JOIN readings r ON i.reading_id = r.id LEFT JOIN users u ON r.collector_id = u.id';
 
     const summary = {
-      paid: db.get(`SELECT COUNT(*) as count, COALESCE(SUM(i.total), 0) as total${from}${summaryWhere} AND i.status = 'paid'`, summaryParams),
-      partial: db.get(`SELECT COUNT(*) as count, COALESCE(SUM(i.total), 0) as total${from}${summaryWhere} AND i.status = 'partial'`, summaryParams),
+      paid: db.get(`SELECT COUNT(*) as count, COALESCE(SUM(i.total), 0) as total${from}${summaryWhere} AND i.status = 'paid' AND NOT (COALESCE(i.carried_amount, 0) > 0 AND COALESCE(i.paid, 0) = 0)`, summaryParams),
+      // A partially paid invoice's card shows what was actually taken on it, not the bill's face
+      // value: the office reads this card as money collected, and SUM(total) would add the still
+      // unpaid remainder of every part-paid bill into a figure that is meant to be cash.
+      partial: db.get(`SELECT COUNT(*) as count, COALESCE(SUM(i.paid), 0) as total${from}${summaryWhere} AND i.status = 'partial'`, summaryParams),
       unpaid: db.get(`SELECT COUNT(*) as count, COALESCE(SUM(i.total), 0) as total${from}${summaryWhere} AND i.status = 'debt'`, summaryParams),
     };
+
+    // What this collector actually took, counted off the receipt ledger rather than off invoice
+    // status. An invoice can sit "debt" while the collector has already taken part of it, and the
+    // office asks for collected totals, not invoice statuses. COUNT(DISTINCT) keeps one invoice
+    // from counting twice when it was paid in more than one receipt.
+    const collectedClause = collected_by ? ' AND rp.collector_id = ?' : '';
+    summary.collected = db.get(
+      `SELECT COUNT(DISTINCT rp.invoice_id) as count, COALESCE(SUM(rp.amount), 0) as total
+       FROM receipt_payments rp JOIN invoices i ON i.id = rp.invoice_id
+       JOIN subscribers s ON s.id = i.subscriber_id JOIN readings r ON r.id = i.reading_id
+       ${summaryWhere}${collectedClause}`,
+      collected_by ? [...summaryParams, collected_by] : summaryParams
+    );
 
     // old_debt_total: what the customer already owed before this bill, so the card can show the
     // two parts separately (this month plus what came before) the way the receipt does.
@@ -149,7 +183,9 @@ router.get('/', auth, (req, res) => {
     // What is left matches the "دين سابق" the receipt prints, so the card and the paper agree.
     const invoices = db.all(`SELECT i.*, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.neighborhood, s.phone as subscriber_phone, s.is_active, s.installation_value, s.installation_paid, u.name as collector_name, r.month, r.year, r.old_reading, r.new_reading, r.consumption, (SELECT COALESCE(SUM(amount), 0) FROM discounts WHERE invoice_id = i.id) as discount_amount,
       (SELECT COALESCE(SUM(d.amount), 0) FROM debts d
-        WHERE d.subscriber_id = i.subscriber_id AND d.settled = 0 AND d.invoice_id IS NULL) as old_debt_total
+        WHERE d.subscriber_id = i.subscriber_id AND d.settled = 0 AND d.invoice_id IS NULL) as old_debt_total,
+      (SELECT cu.name FROM receipt_payments rp JOIN users cu ON cu.id = rp.collector_id
+        WHERE rp.invoice_id = i.id ORDER BY rp.id DESC LIMIT 1) as collected_by_name
       ${from}${where} ORDER BY i.id DESC`, params);
     attachRatesToAll(db, invoices);
 
@@ -159,15 +195,20 @@ router.get('/', auth, (req, res) => {
         const col = "substr(coalesce(s.neighborhood, s.meter_number, ''), 1, instr(coalesce(s.neighborhood, s.meter_number, ''), '/') - 1)";
         return hoods.length === 1 ? ` AND ${col} = ?` : ` AND ${col} IN (${hoods.map(() => '?').join(',')})`;
       })() : '';
+      // Which month's مجمد tab this is. With no month the answer is the period being collected
+      // now, which is the only thing the old `s.is_active = 0` could ever answer, so it also
+      // dropped the subscriber from every other month's tab at the same time.
+      const freezePeriod = resolvePeriod(month, year);
+      const freezeCurrent = billingPeriod();
       const debtorsRaw = db.all(`
         SELECT s.id as subscriber_id, s.name as subscriber_name, s.zone, s.ampere, s.meter_number, s.is_active,
           (SELECT COALESCE(SUM(d.amount), 0) FROM debts d WHERE d.subscriber_id = s.id AND d.settled = 0) as debt_total
         FROM subscribers s
-        WHERE s.zone = ? AND s.is_active = 0
+        WHERE s.zone = ? AND NOT (${notFrozenSql('s', freezePeriod, freezeCurrent)})
           AND s.id IN (SELECT DISTINCT subscriber_id FROM debts WHERE settled = 0)
           ${hoodWhere}
         ORDER BY s.name
-      `, [zone, ...hoods.length === 1 ? [hoods[0]] : hoods]);
+      `, [zone, freezePeriod.month, freezePeriod.year, ...hoods.length === 1 ? [hoods[0]] : hoods]);
       const debtors = [];
       for (const d of debtorsRaw) {
         const debtTotal = typeof d.debt_total === 'number' ? d.debt_total : 0;
@@ -178,7 +219,9 @@ router.get('/', auth, (req, res) => {
           zone: d.zone,
           ampere: d.ampere,
           meter_number: d.meter_number || '',
-          is_active: d.is_active,
+          // Reported as frozen for the displayed month, which is what the subscriber list returns
+          // for that month too; the stored column is about the period being collected right now.
+          is_active: 0,
           total: debtTotal,
           paid: 0,
           remaining: debtTotal,
@@ -235,6 +278,40 @@ router.get('/subscriber/:subscriberId', auth, (req, res) => {
     const prevDebt = db.get('SELECT COALESCE(SUM(amount), 0) as total FROM debts WHERE subscriber_id = ? AND settled = 0 AND invoice_id IS NULL', [invoice.subscriber_id]);
     invoice.previous_debt = prevDebt ? prevDebt.total : 0;
     res.json({ exists: true, invoice });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+/**
+ * Clients who have a reading for the period but no bill yet.
+ *
+ * The batch generator skips anyone who already has an invoice, so a client missed by an earlier run
+ * (or read after it) has no bill and no obvious way to get one. This lists exactly those, so the
+ * admin can flag one and raise it on its own. Declared before `/:id` so it is not read as an id.
+ */
+router.get('/missing', auth, (req, res) => {
+  try {
+    const db = getDb();
+    const { zone, month, year } = req.query;
+    if (!zone) return res.status(400).json({ error: 'المنطقة مطلوبة' });
+    // month/year narrow this to a single period; omitted, every period still waiting for a bill is
+    // returned, so a client read late in any month can be found by name without picking the month.
+    const params = [zone];
+    let periodFilter = '';
+    if (month && year) {
+      periodFilter = ' AND r.month = ? AND r.year = ?';
+      params.push(month, year);
+    }
+    const rows = db.all(
+      `SELECT r.id as reading_id, s.id as subscriber_id, s.name as subscriber_name,
+              s.meter_number, s.ampere, s.neighborhood, r.month, r.year
+       FROM readings r
+       JOIN subscribers s ON r.subscriber_id = s.id
+       WHERE s.zone = ?${periodFilter}
+         AND r.id NOT IN (SELECT reading_id FROM invoices WHERE reading_id IS NOT NULL)
+       ORDER BY r.year DESC, r.month DESC, s.name`,
+      params
+    );
+    res.json(rows);
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -332,16 +409,21 @@ router.post('/', auth, (req, res) => {
 router.post('/generate-batch', auth, (req, res) => {
   try {
     const db = getDb();
-    const { zone, month, year } = req.body;
+    const { zone, month, year, subscriber_id } = req.body;
     if (!zone || !month || !year) return res.status(400).json({ error: 'المنطقة والشهر والسنة مطلوبون' });
+
+    // With a subscriber_id the same run is narrowed to that one client, which is how the admin
+    // raises a single bill for someone the batch missed. Without it, it is the whole zone as before.
+    const subFilter = subscriber_id ? ' AND r.subscriber_id = ?' : '';
+    const subParams = subscriber_id ? [subscriber_id] : [];
 
     const readings = db.all(`
       SELECT r.*, s.ampere, s.zone as sub_zone
       FROM readings r
       JOIN subscribers s ON r.subscriber_id = s.id
-      WHERE s.zone = ? AND r.month = ? AND r.year = ?
+      WHERE s.zone = ? AND r.month = ? AND r.year = ?${subFilter}
         AND r.id NOT IN (SELECT reading_id FROM invoices WHERE reading_id IS NOT NULL)
-    `, [zone, month, year]);
+    `, [zone, month, year, ...subParams]);
 
     let createdCount = 0;
     let totalAmount = 0;
@@ -469,6 +551,10 @@ router.post('/:id/regenerate', auth, adminOnly, (req, res) => {
     if (invoice.superseded_by != null) {
       return res.status(400).json({ error: 'هذه الفاتورة مستبدلة بفاتورة أخرى' });
     }
+    // Re-pricing the whole reading would bill again the money now standing as the client's debt.
+    if (toNum(invoice.carried_amount) > 0) {
+      return res.status(400).json({ error: 'هذه الفاتورة مرحّلة إلى الديون، صحّحها من شاشة الديون' });
+    }
     if (toNum(invoice.paid) > 0) {
       return res.status(400).json({ error: 'لا يمكن إعادة إصدار فاتورة عليها دفعة مسجلة' });
     }
@@ -479,12 +565,16 @@ router.post('/:id/regenerate', auth, adminOnly, (req, res) => {
     const month = invoice.month, year = invoice.year;
     const subscriberId = invoice.subscriber_id;
 
-    // Anything already collected against this period must not be left orphaned: if the office
-    // settled the period by hand, the debt row it created goes with the old invoice.
+    // Anything already raised for this very invoice must not be left orphaned: the old bill is being
+    // replaced, so its own remainder goes with it. Settling the whole period here also wiped debts
+    // that were never part of this bill, writing off money nobody had paid.
+    db.run('UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND invoice_id = ? AND settled = 0',
+      [subscriberId, id]);
     db.run(
-      `UPDATE debts SET settled = 1
-       WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0`,
-      [subscriberId, month, year]);
+      `UPDATE debts SET settled = 1, invoice_id = ?
+       WHERE subscriber_id = ? AND invoice_id IS NULL AND original_month = ? AND original_year = ?
+         AND settled = 0 AND round(amount, 2) = round(?, 2)`,
+      [id, subscriberId, month, year, toNum(invoice.total)]);
 
     // Retire the old row so the reports and the collectors' list both skip it. superseded_by is set
     // to the new invoice's id below, once that id is known.
@@ -555,6 +645,46 @@ router.post('/:id/regenerate', auth, adminOnly, (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+/**
+ * Keep one debt row per invoice, holding exactly what that bill still owes.
+ *
+ * Matching a debt by month/year instead of by invoice was the cause of bills being counted twice: a
+ * debt that merely shared the period got overwritten with this bill's remainder, and the next
+ * correction inserted a second row for the same money. So a linked row is only ever touched through
+ * its own invoice.
+ *
+ * `priorDue` is what the bill owed before this change. An unlinked row of the same period holding
+ * exactly that figure is this bill's own remainder written before debt rows carried their invoice,
+ * so it is adopted rather than left standing as a second bill. An unlinked row of any other amount
+ * is somebody else's money and is left completely alone.
+ *
+ * Returns the number of open debt rows now attached to the invoice.
+ */
+function ensureInvoiceDebt(db, { subscriberId, invoiceId, month, year, remaining, priorDue }) {
+  const open = toNum(db.get(
+    'SELECT COUNT(*) as c FROM debts WHERE subscriber_id = ? AND invoice_id = ? AND settled = 0',
+    [subscriberId, invoiceId])?.c);
+  if (open > 0) return open;
+
+  if (month != null && year != null) {
+    const orphan = db.get(
+      `SELECT id FROM debts
+       WHERE subscriber_id = ? AND invoice_id IS NULL AND original_month = ? AND original_year = ?
+         AND settled = 0 AND round(amount, 2) = round(?, 2)`,
+      [subscriberId, month, year, priorDue]);
+    if (orphan) {
+      db.run('UPDATE debts SET invoice_id = ? WHERE id = ?', [invoiceId, orphan.id]);
+      return 1;
+    }
+  }
+
+  db.run(
+    `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id)
+     VALUES (?, ?, 0, ?, ?, ?)`,
+    [subscriberId, asStored(remaining), month, year, invoiceId]);
+  return 1;
+}
+
 router.post('/:id/mark-printed', auth, (req, res) => {
   try {
     const db = getDb();
@@ -586,6 +716,11 @@ router.post('/:id/close', auth, adminOnly, (req, res) => {
        FROM invoices i LEFT JOIN readings r ON i.reading_id = r.id WHERE i.id = ?`, [id]);
     if (!invoice) return res.status(404).json({ error: 'الفاتورة غير موجودة' });
 
+    // Closing has nothing to do here, and its forgiven-bill path would settle the moved debt for free.
+    if (toNum(invoice.carried_amount) > 0) {
+      return res.status(400).json({ error: 'هذه الفاتورة مرحّلة إلى الديون، صحّحها من شاشة الديون' });
+    }
+
     const due = Math.max(0, toNum(invoice.total) - toNum(invoice.paid));
     // Default to closing the invoice in full; an explicit amount allows a partial receipt.
     const requested = req.body.amount === undefined ? due : Number(req.body.amount);
@@ -605,9 +740,26 @@ router.post('/:id/close', auth, adminOnly, (req, res) => {
       const m = invoice.month, y = invoice.year;
       db.run("UPDATE invoices SET paid = ?, remaining = 0, status = 'paid' WHERE id = ?",
         [toNum(invoice.total), id]);
-      if (m != null && y != null) {
-        db.run('UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
-          [invoice.subscriber_id, m, y]);
+      // The bill's own remainder is forgiven with it. A debt that merely shares the month is a
+      // different amount the customer still owes, so it is left alone: settling it here wiped out
+      // real debt that no collection had ever covered.
+      //
+      // A leftover period debt that the old code created for this same invoice is adopted first, so
+      // a forgiven bill does not leave its own remainder standing as an old debt.
+      const ownDebt = db.get(
+        'SELECT id FROM debts WHERE subscriber_id = ? AND invoice_id = ? AND settled = 0',
+        [invoice.subscriber_id, id]);
+      if (ownDebt) {
+        db.run('UPDATE debts SET settled = 1 WHERE id = ?', [ownDebt.id]);
+      } else {
+        const orphan = db.get(
+          'SELECT id FROM debts WHERE subscriber_id = ? AND invoice_id IS NULL AND original_month = ? AND original_year = ? AND settled = 0',
+          [invoice.subscriber_id, invoice.month, invoice.year]);
+        if (orphan) {
+          // Same bill, written before debt rows carried their invoice. Tie it to the invoice so it is
+          // forgiven with it instead of being chased afterwards.
+          db.run('UPDATE debts SET settled = 1, invoice_id = ? WHERE id = ?', [id, orphan.id]);
+        }
       }
       return res.json({
         success: true,
@@ -623,23 +775,29 @@ router.post('/:id/close', auth, adminOnly, (req, res) => {
       });
     }
 
-    const amount = requested > 0 ? requested : due;
-    const newPaid = toNum(invoice.paid) + amount;
-    const newRemaining = Math.max(0, toNum(invoice.total) - newPaid);
+    // Rounded to the cent before it is stored, so closing a bill whose total is held as
+    // 88.30000000000001 does not leave a 1.4e-14 remainder behind and raise a phantom debt.
+    const amount = round2(requested > 0 ? requested : due);
+    const newPaid = round2(toNum(invoice.paid) + amount);
+    const newRemaining = round2(Math.max(0, toNum(invoice.total) - newPaid));
     const status = newRemaining <= 0 ? 'paid' : 'partial';
     db.run('UPDATE invoices SET paid = ?, remaining = ?, status = ? WHERE id = ?', [newPaid, newRemaining, status, id]);
 
-    const m = invoice.month, y = invoice.year;
+    // The remainder is tracked against the bill that produced it. Matching a debt row by month/year
+    // used to overwrite an unrelated debt of the same period, which then reappeared as a second
+    // standalone row the next time a reading was corrected.
     if (newRemaining > 0) {
-      const existing = db.get(
-        'SELECT id FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
-        [invoice.subscriber_id, m, y]);
-      if (existing) db.run('UPDATE debts SET amount = ? WHERE id = ?', [newRemaining, existing.id]);
-      else db.insert('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)',
-        [invoice.subscriber_id, newRemaining, m, y]);
+      const own = db.get(
+        'SELECT id FROM debts WHERE subscriber_id = ? AND invoice_id = ? AND settled = 0',
+        [invoice.subscriber_id, id]);
+      if (own) db.run('UPDATE debts SET amount = ? WHERE id = ?', [asStored(newRemaining), own.id]);
+      else db.insert(
+        `INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id)
+         VALUES (?, ?, 0, ?, ?, ?)`,
+        [invoice.subscriber_id, asStored(newRemaining), invoice.month, invoice.year, id]);
     } else {
-      db.run('UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND original_month = ? AND original_year = ?',
-        [invoice.subscriber_id, m, y]);
+      db.run('UPDATE debts SET settled = 1 WHERE subscriber_id = ? AND invoice_id = ? AND settled = 0',
+        [invoice.subscriber_id, id]);
     }
 
     const officeId = getOfficeId(db);
@@ -650,6 +808,10 @@ router.post('/:id/close', auth, adminOnly, (req, res) => {
       amount,
       source: 'admin',
       note: req.body.note || 'إغلاق من الإدارة',
+      // This route settles the invoice only, so the whole receipt is the invoice part. Leaving the
+      // split off used to write 0/0, which made the office's own closings unreadable in the ledger.
+      invoiceAmount: amount,
+      debtAmount: 0,
     });
 
     res.json({
@@ -693,6 +855,10 @@ router.post('/:id/unclose', auth, adminOnly, (req, res) => {
 
     const paid = toNum(invoice.paid);
     const status = invoice.status;
+    // A bill that moved with nothing paid only reads as paid. There is no money on it to return.
+    if (paid <= 0 && toNum(invoice.carried_amount) > 0) {
+      return res.status(400).json({ error: 'هذه الفاتورة مرحّلة إلى الديون، صحّحها من شاشة الديون' });
+    }
     if (paid <= 0 && status !== 'paid' && status !== 'partial') {
       return res.status(400).json({ error: 'الفاتورة غير مغلقة، لا يوجد ما يُرجَع' });
     }
@@ -751,38 +917,33 @@ router.post('/:id/unclose', auth, adminOnly, (req, res) => {
     const total = toNum(invoice.total);
     db.run("UPDATE invoices SET paid = 0, remaining = ?, status = 'debt' WHERE id = ?", [total, id]);
 
-    const m = invoice.month, y = invoice.year;
     let reopenedDebts = 0;
-    if (m != null && y != null) {
-      // Closing settles the whole period for this subscriber (see the close route), so the exact
-      // inverse has to look at the same period. Blanket-reopening every settled debt of the period
-      // would drag back bills the customer genuinely paid on another invoice of the same month,
-      // which is the same mistake in reverse.
-      //
-      // The split is on whether the money was ever actually collected: a debt_settlements row means
-      // somebody paid it and it stays settled however the invoice is returned. A debt that is
-      // settled with no settlement row was closed by the invoice and never collected, so that is
-      // what gets reopened. Debt tied to this very invoice is included whatever it looks like,
-      // since it is this invoice's own remainder and not somebody else's bill.
+    {
+      // The bill's own remainder reopens unconditionally: it is this invoice's money, and unclose
+      // just put the invoice back to unpaid, so leaving its debt settled would show a bill that
+      // looks owed but can never be chased. Linked rows are matched by invoice, never by period,
+      // because another bill of the same month is a different amount the customer really paid.
+      db.run('UPDATE debts SET settled = 0 WHERE subscriber_id = ? AND invoice_id = ? AND settled = 1',
+        [invoice.subscriber_id, id]);
+
+      // A genuine old debt of the same period that closing had settled is reopened at the figure it
+      // had. It stays unlinked and keeps its own amount, because it is a separate debt from this
+      // bill. A debt_settlements row means the money was really collected, so it stays settled.
       db.run(
         `UPDATE debts SET settled = 0
-         WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 1
-           AND (invoice_id = ? OR NOT EXISTS (
-             SELECT 1 FROM debt_settlements t WHERE t.debt_id = debts.id))`,
-        [invoice.subscriber_id, m, y, id]);
-      const row = db.get(
-        'SELECT COUNT(*) as c FROM debts WHERE subscriber_id = ? AND settled = 0 AND original_month = ? AND original_year = ?',
-        [invoice.subscriber_id, m, y]);
-      reopenedDebts = toNum(row?.c);
+         WHERE subscriber_id = ? AND invoice_id IS NULL AND original_month = ? AND original_year = ?
+           AND settled = 1
+           AND NOT EXISTS (SELECT 1 FROM debt_settlements t WHERE t.debt_id = debts.id)`,
+        [invoice.subscriber_id, invoice.month, invoice.year]);
 
-      // If the period has no debt row at all the reopened invoice would never be chased on its own.
-      // One is created for it, tied to the invoice so the two are never counted as separate bills.
-      if (reopenedDebts === 0) {
-        db.run(
-          'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id) VALUES (?, ?, 0, ?, ?, ?)',
-          [invoice.subscriber_id, total, m, y, id]);
-        reopenedDebts = 1;
-      }
+      reopenedDebts = ensureInvoiceDebt(db, {
+        subscriberId: invoice.subscriber_id,
+        invoiceId: id,
+        month: invoice.month,
+        year: invoice.year,
+        remaining: total,
+        priorDue: total,
+      });
     }
 
     console.log(`invoice ${id} unclosed by user ${req.user?.id}: removed ${removed} from office ${officeId}, ${foreignAmount} from collector receipts, reason: ${reason}`);
@@ -835,6 +996,11 @@ router.delete('/:id', auth, adminOnly, (req, res) => {
       return res.status(400).json({ error: 'هذه الفاتورة مستبدلة بفاتورة أخرى' });
     }
 
+    // Deleting it would free the reading to be billed again on top of the debt it became.
+    if (toNum(invoice.carried_amount) > 0) {
+      return res.status(400).json({ error: 'هذه الفاتورة مرحّلة إلى الديون، صحّحها من شاشة الديون' });
+    }
+
     const receipts = db.get(
       'SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as amount FROM receipt_payments WHERE invoice_id = ?',
       [id]);
@@ -862,6 +1028,91 @@ router.delete('/:id', auth, adminOnly, (req, res) => {
       was_special: toNum(invoice.is_special) === 1,
       discounts_released: toNum(released?.count),
     });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+/**
+ * Wipes every invoice of one month in one zone, for a month that was billed by mistake.
+ *
+ * Unlike deleting one invoice, this leaves nothing behind for the month to be counted by: the debts
+ * the bills raised go too, and so do retired rows, which would otherwise keep holding their reading
+ * and stop "توليد الفواتير" from ever billing it again.
+ *
+ *   - The whole month is refused if any of it carries money: a receipt, a settlement against one of
+ *     its debts, or a paid figure. Erasing those would leave the cash with nobody and a collector's
+ *     balance permanently wrong, so those invoices are returned to unpaid first and named here.
+ *   - An unlinked debt is only taken when it is exactly a bill's own remainder from before debt rows
+ *     carried their invoice. Any other debt of the month is real arrears and stays.
+ *   - Readings stay, so the month can be billed again. Discounts are released for the same reason.
+ *
+ * `dry_run` reports all of this without changing anything, so the admin sees it before agreeing.
+ */
+router.post('/wipe-period', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const { zone, month, year, dry_run } = req.body;
+    if (!zone || !month || !year) return res.status(400).json({ error: 'المنطقة والشهر والسنة مطلوبون' });
+
+    const invoices = db.all(
+      `SELECT i.id, i.subscriber_id, i.invoice_number, i.total, i.paid, i.carried_amount, i.superseded_by, s.name as subscriber_name,
+              (SELECT COUNT(*) FROM receipt_payments rp WHERE rp.invoice_id = i.id) as receipts,
+              (SELECT COUNT(*) FROM debt_settlements t JOIN debts d ON t.debt_id = d.id WHERE d.invoice_id = i.id OR d.carried_from_invoice = i.id) as settlements
+       FROM invoices i
+       JOIN readings r ON i.reading_id = r.id
+       JOIN subscribers s ON i.subscriber_id = s.id
+       WHERE s.zone = ? AND r.month = ? AND r.year = ?`, [zone, month, year]);
+
+    const blocked = invoices
+      .filter(i => toNum(i.receipts) > 0 || toNum(i.settlements) > 0 || toNum(i.paid) > 0)
+      .map(i => ({
+        invoice_id: i.id,
+        invoice_number: i.invoice_number,
+        subscriber_name: i.subscriber_name,
+        paid: toNum(i.paid),
+        retired: i.superseded_by != null,
+      }));
+
+    const ids = invoices.map(i => i.id);
+    const marks = ids.map(() => '?').join(',');
+    const linkedDebts = ids.length
+      ? db.all(`SELECT id FROM debts WHERE invoice_id IN (${marks}) OR carried_from_invoice IN (${marks})`, [...ids, ...ids]).map(d => d.id)
+      : [];
+
+    const legacyDebts = [];
+    for (const i of invoices) {
+      if (i.superseded_by != null) continue;
+      const legacy = db.get(
+        `SELECT id FROM debts
+         WHERE subscriber_id = ? AND invoice_id IS NULL AND original_month = ? AND original_year = ?
+           AND settled = 0 AND round(amount, 2) = round(?, 2) AND carried_from_invoice IS NULL
+           AND NOT EXISTS (SELECT 1 FROM debt_settlements t WHERE t.debt_id = debts.id)`,
+        [i.subscriber_id, month, year, toNum(i.total)]);
+      if (legacy) legacyDebts.push(legacy.id);
+    }
+
+    const summary = {
+      invoices: invoices.length,
+      total: round2(invoices.filter(i => i.superseded_by == null).reduce((s, i) => s + toNum(i.total) + toNum(i.carried_amount), 0)),
+      debts_removed: linkedDebts.length + legacyDebts.length,
+      blocked,
+    };
+    if (dry_run) return res.json({ success: true, dry_run: true, ...summary });
+    if (blocked.length > 0) {
+      return res.status(400).json({ error: 'توجد مبالغ مسددة على فواتير هذا الشهر، أرجعها غير مدفوعة أولاً', ...summary });
+    }
+    if (ids.length === 0) return res.json({ success: true, ...summary, discounts_released: 0 });
+
+    const debtIds = [...linkedDebts, ...legacyDebts];
+    if (debtIds.length > 0) {
+      db.run(`DELETE FROM debts WHERE id IN (${debtIds.map(() => '?').join(',')})`, debtIds);
+    }
+    const released = db.get(`SELECT COUNT(*) as count FROM discounts WHERE invoice_id IN (${marks})`, ids);
+    db.run(`UPDATE discounts SET invoice_id = NULL WHERE invoice_id IN (${marks})`, ids);
+    db.run(`DELETE FROM invoices WHERE id IN (${marks})`, ids);
+
+    console.log(`invoices of ${month}/${year} in ${zone} wiped by user ${req.user?.id}: ${ids.length} invoices, ${debtIds.length} debts`);
+
+    res.json({ success: true, ...summary, discounts_released: toNum(released?.count) });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
+const { collectionMonthRange } = require('../utils/period');
 
 const router = express.Router();
 
@@ -67,11 +68,14 @@ router.get('/:zone/:year', auth, (req, res) => {
         [zoneName, mStr, year.toString()]
       );
 
+      // Debt money follows the collection window (26th of the month through the 25th of the next),
+      // not the calendar month, so a debt the collector closes in early October is September's.
+      const debtWindow = collectionMonthRange(m, year);
       const debtIncome = db.get(
         `SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements ds
          JOIN subscribers s ON ds.subscriber_id = s.id
-         WHERE s.zone_id = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?`,
-        [zoneId, mStr, year.toString()]
+         WHERE s.zone_id = ? AND ds.settled_at >= ? AND ds.settled_at < ?`,
+        [zoneId, debtWindow.start, debtWindow.end]
       );
 
       const manualIncome = db.get(

@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
+const { collectionMonthRange } = require('../utils/period');
 
 const router = express.Router();
 
@@ -22,7 +23,7 @@ router.get('/stats', auth, (req, res) => {
     const collectorCount = db.get("SELECT COUNT(*) as count FROM users WHERE role = 'collector'").count;
 
     const monthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [queryMonth, queryYear]
     );
 
@@ -40,10 +41,11 @@ router.get('/stats', auth, (req, res) => {
 
     const mq = ('0' + queryMonth).slice(-2);
     const pq = ('0' + prevMonth).slice(-2);
-    const monthDebtIncome = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE strftime('%m', settled_at) = ? AND strftime('%Y', settled_at) = ?", [mq, String(queryYear)]).total;
+    const debtWindow = collectionMonthRange(queryMonth, queryYear);
+    const monthDebtIncome = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debt_settlements WHERE settled_at >= ? AND settled_at < ?", [debtWindow.start, debtWindow.end]).total;
 
     const zoneStats = db.all(
-      `SELECT s.zone, COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total
+      `SELECT s.zone, COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as total
       FROM invoices i
       JOIN readings r ON i.reading_id = r.id
       JOIN subscribers s ON i.subscriber_id = s.id
@@ -54,7 +56,7 @@ router.get('/stats', auth, (req, res) => {
 
     const collectorStats = db.all(
       `SELECT u.id, u.name, u.zone as collector_zone, COUNT(DISTINCT s.id) as subscriber_count,
-        COALESCE(SUM(i.total), 0) as invoices_total, COALESCE(SUM(i.paid), 0) as collected
+        COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as invoices_total, COALESCE(SUM(i.paid), 0) as collected
       FROM users u LEFT JOIN subscribers s ON s.zone = u.zone AND s.is_active = 1
       LEFT JOIN readings r ON r.collector_id = u.id AND r.month = ? AND r.year = ?
       LEFT JOIN invoices i ON i.reading_id = r.id AND i.superseded_by IS NULL

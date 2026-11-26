@@ -3,6 +3,7 @@ const { getDb } = require('../database');
 const { auth, adminOnly } = require('../middleware/auth');
 const { normalizeReadingDate, readDayNumber, isReadingDayAllowed, readingWindowDays, READING_WINDOW_START, READING_WINDOW_END } = require('../utils/date');
 const { findPricing } = require('../lib/pricing');
+const { round2, asStored } = require('../utils/money');
 const multer = require('multer');
 const path = require('path');
 
@@ -210,20 +211,25 @@ router.put('/:id', auth, adminOnly, (req, res) => {
 // Keep the debt row for a period consistent with the corrected invoice remaining balance.
 function syncDebt(db, subscriberId, month, year) {
   const invoice = db.get(
-    'SELECT i.id, i.remaining FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE i.subscriber_id = ? AND r.month = ? AND r.year = ? LIMIT 1',
+    `SELECT i.id, i.total, i.paid FROM invoices i JOIN readings r ON i.reading_id = r.id
+     WHERE i.subscriber_id = ? AND r.month = ? AND r.year = ? AND i.is_special = 0
+     ORDER BY i.id DESC LIMIT 1`,
     [subscriberId, month, year]
   );
   if (!invoice) return;
-  const remaining = toNum0(invoice.remaining);
-  const existing = db.get(
-    'SELECT id FROM debts WHERE subscriber_id = ? AND original_month = ? AND original_year = ? AND settled = 0',
-    [subscriberId, month, year]
+  // The remainder belongs to the bill it came from. It used to be matched by month/year only, so once
+  // the bill's own debt row had been settled the correction inserted a second standalone row for the
+  // same money and the card showed it twice: once as the bill's المتبقي and again as دين سابق.
+  const remaining = round2(Math.max(0, toNum0(invoice.total) - toNum0(invoice.paid)));
+  const own = db.get(
+    'SELECT id FROM debts WHERE subscriber_id = ? AND invoice_id = ? AND settled = 0',
+    [subscriberId, invoice.id]
   );
   if (remaining > 0) {
-    if (existing) db.run('UPDATE debts SET amount = ? WHERE id = ?', [remaining, existing.id]);
-    else db.run('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, ?, ?)', [subscriberId, remaining, month, year]);
-  } else if (existing) {
-    db.run('UPDATE debts SET settled = 1 WHERE id = ?', [existing.id]);
+    if (own) db.run('UPDATE debts SET amount = ? WHERE id = ?', [asStored(remaining), own.id]);
+    else db.run('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id) VALUES (?, ?, 0, ?, ?, ?)', [subscriberId, asStored(remaining), month, year, invoice.id]);
+  } else if (own) {
+    db.run('UPDATE debts SET settled = 1 WHERE id = ?', [own.id]);
   }
 }
 
@@ -253,10 +259,15 @@ function computeAmount(db, sub, consumption) {
 }
 
 function refreshInvoice(db, readingId, amountDue) {
-  const invoice = db.get('SELECT id, paid FROM invoices WHERE reading_id = ?', [readingId]);
+  const invoice = db.get('SELECT id, paid, carried_amount FROM invoices WHERE reading_id = ?', [readingId]);
   if (!invoice) return false;
   const discount = toNum0(db.get('SELECT COALESCE(SUM(amount), 0) as d FROM discounts WHERE invoice_id = ?', [invoice.id]).d);
-  const total = Math.max(0, amountDue - discount);
+  // Money already moved to the client's debts is still owed there, so it stays off the bill. Only a
+  // correction that raises the bill leaves something new on it.
+  const carried = toNum0(invoice.carried_amount);
+  const total = carried > 0
+    ? Math.max(toNum0(invoice.paid), amountDue - discount - carried)
+    : Math.max(0, amountDue - discount);
   const newPaid = Math.min(toNum0(invoice.paid), total);
   const newRemaining = Math.max(0, total - newPaid);
   let status = 'debt';

@@ -193,18 +193,47 @@ async function main() {
   await check('a debt the office was already chasing keeps the figure it had', async () => {
     clear();
     // The real shape of this: a debt row for the period that predates the invoice and carries its
-    // own amount. Closing settles it without touching the amount, so reopening must settle nothing
-    // and change nothing either, or the office starts chasing a different number than before.
+    // own amount. It is somebody else's money, so returning the bill must not overwrite its figure.
+    // The bill's own remainder is a separate row tied to the invoice, which is why there are two:
+    // the old debt at 74.64 and this bill at 91.50.
     const { invoiceId, subscriberId } = seed({ total: 91.5, closedWith: 91.5 });
     const d = db();
-    d.run('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 1, 9, 2026)',
+    const oldDebtId = d.insert(
+      'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 1, 9, 2026)',
       [subscriberId, 74.64]);
     const res = await post(`/invoices/${invoiceId}/unclose`, adminToken, { reason: 'خطأ' });
     assert.strictEqual(res.status, 200, `unclose failed: ${JSON.stringify(res.body)}`);
-    const debts = d.all('SELECT amount, settled FROM debts WHERE subscriber_id = ?', [subscriberId]);
-    assert.strictEqual(debts.length, 1, `a second debt row was created: ${JSON.stringify(debts)}`);
-    assert.strictEqual(debts[0].settled, 0, 'the debt is still settled');
-    assert.strictEqual(debts[0].amount, 74.64, 'the debt figure the office was chasing was overwritten');
+
+    const oldDebt = d.get('SELECT amount, settled, invoice_id FROM debts WHERE id = ?', [oldDebtId]);
+    assert.strictEqual(oldDebt.amount, 74.64, 'the debt figure the office was chasing was overwritten');
+    assert.strictEqual(oldDebt.settled, 0, 'the old debt was left settled, so it cannot be chased');
+    assert.strictEqual(oldDebt.invoice_id, null,
+      'an unrelated old debt was adopted as this bill, so the two would be chased as one');
+
+    const own = d.get('SELECT amount, settled FROM debts WHERE subscriber_id = ? AND invoice_id = ?',
+      [subscriberId, invoiceId]);
+    assert.ok(own, 'the reopened bill has no debt row of its own to chase');
+    assert.strictEqual(own.amount, 91.5, 'the reopened bill is chased at the wrong figure');
+    assert.strictEqual(own.settled, 0, "the reopened bill's own debt is still settled");
+  });
+
+  await check('a leftover old debt of the same period that is really this bill is adopted, not doubled', async () => {
+    clear();
+    // Rows written before debt rows carried their invoice look like old debts. One holding exactly
+    // what the bill owes is this bill's remainder, so it is adopted rather than chased twice.
+    const { invoiceId, subscriberId } = seed({ total: 91.5, closedWith: 91.5 });
+    const d = db();
+    const legacyId = d.insert(
+      'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 1, 9, 2026)',
+      [subscriberId, 91.5]);
+    const res = await post(`/invoices/${invoiceId}/unclose`, adminToken, { reason: 'خطأ' });
+    assert.strictEqual(res.status, 200, `unclose failed: ${JSON.stringify(res.body)}`);
+
+    const rows = d.all('SELECT amount, settled, invoice_id FROM debts WHERE subscriber_id = ?', [subscriberId]);
+    assert.strictEqual(rows.length, 1, `the same money is chased twice: ${JSON.stringify(rows)}`);
+    assert.strictEqual(rows[0].invoice_id, invoiceId, 'the leftover row was not adopted by the bill');
+    assert.strictEqual(d.get('SELECT settled FROM debts WHERE id = ?', [legacyId]).settled, 0,
+      'the adopted remainder was left settled');
   });
 
   await check('a debt the customer paid earlier on the same period is not dragged back open', async () => {

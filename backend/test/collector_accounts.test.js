@@ -9,6 +9,10 @@ const path = require('node:path');
 
 const TMP_DB = path.join(os.tmpdir(), `electricity_collectors_test_${process.pid}.db`);
 process.env.ELECTRICITY_DB = TMP_DB;
+// Several cases below deliberately record two identical part-payments back to back to exercise the
+// invoice-remainder takeover, so the repeated-tap guard — which exists for a real double tap in the
+// field — is switched off for this suite and covered on its own in collection_flow.test.js.
+process.env.RECEIPT_DEDUP_SECONDS = '0';
 
 const express = require('express');
 const jwt = require('jsonwebtoken');
@@ -19,6 +23,7 @@ const invoicesRouter = require('../src/routes/invoices');
 const paymentsRouter = require('../src/routes/payments');
 const debtsRouter = require('../src/routes/debts');
 const { getOfficeId } = require('../src/lib/collections');
+const { collectionPeriod } = require('../src/utils/period');
 
 const cases = [];
 const testCase = (name, fn) => cases.push([name, fn]);
@@ -145,6 +150,32 @@ testCase('the collectors list includes every collector plus the office, with bal
   }
 });
 
+testCase('a debt cannot be added on top of an unpaid bill for the same money', async () => {
+  // The office reported this twice: a subscriber with no old debt was shown an invoice of 14.50 and,
+  // on the same card, an old debt of 14.50. Adding a debt while a bill is still open is how that
+  // happens, so it is refused and the open bill is named instead.
+  seed();
+  const { subId, invoiceId, total } = makeInvoice('Ali', ZONE, 9, 2);
+
+  const res = await post('/api/debts', { subscriber_id: subId, amount: total });
+  assert.strictEqual(res.status, 400, `the debt was accepted: ${JSON.stringify(res.body)}`);
+  assert.ok(res.body.open_invoices?.some(i => i.id === invoiceId),
+    `the response does not point at the open bill: ${JSON.stringify(res.body)}`);
+  assert.strictEqual(getDb().get('SELECT COUNT(*) as c FROM debts WHERE subscriber_id = ?', [subId]).c, 0,
+    'the duplicate debt row was written anyway');
+});
+
+testCase('a debt is still allowed once the bill is settled', async () => {
+  seed();
+  const { subId, invoiceId, total } = makeInvoice('Ann', ZONE, 9, 2);
+  await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total });
+
+  const res = await post('/api/debts', { subscriber_id: subId, amount: 25 });
+  assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+  const row = getDb().get('SELECT amount FROM debts WHERE id = ?', [res.body.id]);
+  assert.strictEqual(row.amount, 25, 'the debt was not recorded at the amount entered');
+});
+
 testCase('a collector closing a receipt is credited in their own account', async () => {
   seed();
   const { subId, invoiceId, total } = makeInvoice('Ann', ZONE, 9, 2);
@@ -229,6 +260,9 @@ testCase('a collector cannot close an invoice or post a settlement', async () =>
   assert.strictEqual(closeRes.status, 403, 'collectors must not close invoices');
   const settleRes = await post('/api/collectors-routes/collectors/2/receive', { amount: 10 }, col1Token);
   assert.strictEqual(settleRes.status, 403, 'collectors must not settle their own balance');
+  // Nor may one quietly undo an entry the office made: the balance is the office's record of cash.
+  const undoRes = await del('/api/collectors-routes/collectors/2/settlements/1', col1Token);
+  assert.strictEqual(undoRes.status, 403, 'collectors must not reverse a settlement either');
 });
 
 testCase('تسوية reduces the balance and can be reversed', async () => {
@@ -238,6 +272,9 @@ testCase('تسوية reduces the balance and can be reversed', async () => {
 
   const settle = await post('/api/collectors-routes/collectors/2/receive', { amount: 400, note: 'تسوية' }, adminToken);
   assert.strictEqual(settle.status, 200, JSON.stringify(settle.body));
+  // The screen wires تراجع straight to the row that was just written, so the id has to come back
+  // from the same request rather than being looked up afterwards — a second تسوية could land first.
+  assert.ok(settle.body.id, `no settlement id returned: ${JSON.stringify(settle.body)}`);
   let stats = await get('/api/collectors-routes/collectors/2/stats', adminToken);
   assert.strictEqual(stats.body.balance, total - 400, 'balance drops after settlement');
 
@@ -245,6 +282,7 @@ testCase('تسوية reduces the balance and can be reversed', async () => {
   assert.strictEqual(list.status, 200);
   assert.strictEqual(list.body.length, 1);
   assert.strictEqual(list.body[0].amount, 400);
+  assert.strictEqual(list.body[0].id, settle.body.id, 'the id returned on the way in is the row on the way out');
 
   const removed = await del(`/api/collectors-routes/collectors/2/settlements/${list.body[0].id}`, adminToken);
   assert.strictEqual(removed.status, 200);
@@ -531,11 +569,15 @@ testCase('clearing an old debt does not offset this month\'s billing', async () 
   assert.strictEqual(stats.body.monthRemaining, 1250, 'the full current bill is still outstanding');
   assert.strictEqual(stats.body.collectedTotal, 60, 'but the cash is counted as collected');
 
-  // Debt income is dated by when the debt was paid off, not the period the debt came from, so it
-  // shows up in the month it was settled rather than back in month 9.
-  assert.strictEqual(stats.body.settledDebtIncome, 0, 'a debt paid today is not September income');
-  const thisMonth = await get('/api/collectors-routes/collectors/2/stats', adminToken);
-  assert.strictEqual(thisMonth.body.settledDebtIncome, 60, 'it is reported in the month it was taken');
+  // Debt income follows the collection window (the 26th to the 25th) rather than the calendar
+  // month, so it lands in the collection period that contains the day it was settled, not in the
+  // month the debt came from. The period is resolved from today so the assertion does not depend on
+  // the day the suite happens to run.
+  const period = collectionPeriod();
+  const own = await get(`/api/collectors-routes/collectors/2/stats?month=${period.month}&year=${period.year}`, adminToken);
+  assert.strictEqual(own.body.settledDebtIncome, 60, 'a debt settled today is income of the collection period containing today');
+  const elsewhere = await get('/api/collectors-routes/collectors/2/stats?month=1&year=2020', adminToken);
+  assert.strictEqual(elsewhere.body.settledDebtIncome, 0, 'a period that cannot contain today reports no debt income');
 });
 
 testCase('paying part of this month\'s bill reduces what is still owed', async () => {
@@ -547,25 +589,29 @@ testCase('paying part of this month\'s bill reduces what is still owed', async (
   assert.strictEqual(stats.body.settledDebtIncome, 0, 'and it is not reported as debt income');
 });
 
-testCase('paying an invoice never settles an old debt from the same month', async () => {
+testCase('clearing an old debt never rewrites it into the bill remainder', async () => {
   seed();
   const db = getDb();
   const { subId, invoiceId, total } = makeInvoice('Rami', ZONE, 9, 2);
   // An older debt that happens to carry the same month as the invoice. Nothing ties the two
-  // together, so it is a separate amount still owed.
+  // together, so it is a separate amount, cleared first when the customer pays.
   const debtId = makeDebt(subId, 100, 9, 2026);
 
-  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total }, col1Token);
+  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: 700 }, col1Token);
   assert.strictEqual(res.status, 200, JSON.stringify(res.body));
 
-  const invoice = db.get('SELECT paid, remaining, status FROM invoices WHERE id = ?', [invoiceId]);
-  assert.strictEqual(invoice.status, 'paid', 'the invoice is paid');
-  assert.strictEqual(invoice.remaining, 0);
-
+  // The 100 of arrears is cleared out of the 700, and the remaining 600 comes off the bill.
   const debt = db.get('SELECT amount, settled FROM debts WHERE id = ?', [debtId]);
-  assert.strictEqual(debt.settled, 0, 'the old debt must stay open: no money was taken for it');
-  assert.strictEqual(debt.amount, 100, 'and keep its full amount');
-  assert.strictEqual(res.body.debt_remaining, 100, 'and still be reported as owed');
+  assert.strictEqual(debt.settled, 1, 'the arrears were cleared by the money taken for them');
+  assert.strictEqual(debt.amount, 100, 'and the row keeps its own amount');
+
+  const invoice = db.get('SELECT paid, remaining, status FROM invoices WHERE id = ?', [invoiceId]);
+  assert.strictEqual(invoice.status, 'partial');
+  assert.strictEqual(invoice.remaining, total - 600, 'the rest came off the bill');
+  // The bill's own remainder is tied to the bill, so it is not reported again as old debt.
+  assert.strictEqual(res.body.debt_remaining, 0, 'the bill remainder is not double-counted as old debt');
+  const linked = db.get('SELECT amount FROM debts WHERE invoice_id = ? AND settled = 0', [invoiceId]);
+  assert.strictEqual(linked.amount, total - 600);
 });
 
 testCase('the whole combined amount clears both, when the customer actually pays it', async () => {
@@ -651,21 +697,22 @@ testCase('a part payment still leaves the remainder as a new debt, as before', a
   assert.strictEqual(db.get('SELECT amount FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]).amount, total - 20);
 });
 
-testCase('an old debt left unlinked by an earlier version survives a full payment', async () => {
+testCase('an old debt left unlinked by an earlier version is cleared before the bill', async () => {
   seed();
   const db = getDb();
   const { subId, invoiceId, total } = makeInvoice('Mahmoud', ZONE, 9, 2);
   // Exactly the reported case: the debt is NULL-linked because it predates the invoice link, and
   // it carries the same month as the invoice. Nothing says they are the same amount.
   db.run('INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, ?, 0, 9, 2026)',
-    [subId, 114.8]);
+    [subId, 200]);
 
-  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total }, col1Token);
+  const res = await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: 500 }, col1Token);
   assert.strictEqual(res.status, 200, JSON.stringify(res.body));
-  assert.strictEqual(db.get('SELECT status FROM invoices WHERE id = ?', [invoiceId]).status, 'paid');
-  assert.strictEqual(db.get('SELECT amount FROM debts WHERE subscriber_id = ? AND settled = 0', [subId]).amount, 114.8,
-    'the old debt keeps its amount: only the invoice was paid');
-  assert.strictEqual(res.body.debt_remaining, 114.8);
+  const old = db.get('SELECT amount, settled FROM debts WHERE subscriber_id = ? AND invoice_id IS NULL', [subId]);
+  assert.strictEqual(old.amount, 200, 'the old debt keeps its amount rather than being rewritten');
+  assert.strictEqual(old.settled, 1, 'it was cleared first, out of the money handed over');
+  assert.strictEqual(db.get('SELECT status FROM invoices WHERE id = ?', [invoiceId]).status, 'partial');
+  assert.strictEqual(res.body.debt_remaining, 0, 'the bill remainder is not reported as old debt');
 });
 
 testCase('the remainder of a part-paid invoice is taken over, not duplicated', async () => {
@@ -761,7 +808,10 @@ testCase('the collector stats carries the account list its screens read', async 
   makeDebt(subId, 55);
   await post(`/api/debts/subscriber/${subId}/settle`, { amount: 55 }, col1Token);
 
-  const stats = await get('/api/collectors-routes/collectors/2/stats', adminToken);
+  // The debt was settled today, so it belongs to the collection period that contains today rather
+  // than to the bare calendar month. Asking for that period keeps this independent of the run date.
+  const period = collectionPeriod();
+  const stats = await get(`/api/collectors-routes/collectors/2/stats?month=${period.month}&year=${period.year}`, adminToken);
   // Both admin screens read `subscribers`; without it they render "لا يوجد" forever.
   assert.ok(Array.isArray(stats.body.subscribers), 'the account list is returned');
   assert.strictEqual(stats.body.subscribers.length, 1);
@@ -834,6 +884,68 @@ testCase('a collector cannot delete an invoice', async () => {
   const { invoiceId } = makeInvoice('Sid', ZONE, 9, 2);
   const res = await del(`/api/invoices/${invoiceId}`, col1Token);
   assert.strictEqual(res.status, 403, 'deleting is the office’s call, not a field one');
+});
+
+testCase('the office account is reported once per zone, not whole under each', async () => {
+  seed();
+  const db = getDb();
+  const officeId = getOfficeId(db);
+
+  // The office closes receipts in both zones, so it is listed in both zone screens. Reporting its
+  // whole month under each one books the same money into Barouk and again into Baissour.
+  const a = makeInvoice('ZoneA', 'test-zone', 9, officeId);
+  const b = makeInvoice('ZoneB', 'other-zone', 9, officeId);
+  await post(`/api/invoices/${a.invoiceId}/close`, {}, adminToken);
+  await post(`/api/invoices/${b.invoiceId}/close`, {}, adminToken);
+
+  const q = (zone) => zone
+    ? `/api/collectors-routes/collectors/${officeId}/stats?month=9&year=2026&zone=${encodeURIComponent(zone)}`
+    : `/api/collectors-routes/collectors/${officeId}/stats?month=9&year=2026`;
+
+  const unscoped = await get(q(null), adminToken);
+  assert.strictEqual(unscoped.body.monthCollected, a.total + b.total, 'the whole account, when no zone is named');
+  assert.strictEqual(unscoped.body.receipts.length, 2);
+
+  const one = await get(q('test-zone'), adminToken);
+  assert.strictEqual(one.body.monthCollected, a.total, `test-zone must not carry other-zone's money: ${JSON.stringify(one.body.receipts)}`);
+  assert.strictEqual(one.body.receipts.length, 1, 'and only its own closure is listed');
+  assert.strictEqual(one.body.subscribers.length, 1);
+  assert.strictEqual(one.body.subscribers[0].name, 'ZoneA');
+  assert.strictEqual(one.body.monthTotal, a.total, 'the billed total is that zone only, so the remainder is right');
+
+  const two = await get(q('other-zone'), adminToken);
+  assert.strictEqual(two.body.monthCollected, b.total, 'the other zone reports its own share');
+  assert.strictEqual(two.body.receipts.length, 1);
+
+  // Adding the two zone figures must give the unscoped one: nothing counted twice, nothing lost.
+  assert.strictEqual(one.body.monthCollected + two.body.monthCollected, unscoped.body.monthCollected,
+    'the two zones add up to the account rather than double-counting it');
+});
+
+testCase('the office account is listed in every zone but its own figures stay whole', async () => {
+  seed();
+  const db = getDb();
+  const officeId = getOfficeId(db);
+  // The balance is one cash account. Scoping it by zone would make the same account show two
+  // different balances depending on which screen asked.
+  const a = makeInvoice('ZoneC', 'test-zone', 9, officeId);
+  await post(`/api/invoices/${a.invoiceId}/close`, {}, adminToken);
+  await post(`/api/collectors-routes/collectors/${officeId}/receive`, { amount: 100 }, adminToken);
+
+  const unscoped = await get(`/api/collectors-routes/collectors/${officeId}/stats?month=9&year=2026`, adminToken);
+  const scoped = await get(`/api/collectors-routes/collectors/${officeId}/stats?month=9&year=2026&zone=${encodeURIComponent('test-zone')}`, adminToken);
+  assert.strictEqual(scoped.body.balance, unscoped.body.balance, 'the balance does not change with the zone');
+  assert.strictEqual(scoped.body.balance, a.total - 100, 'opening + collected - settled, exactly');
+});
+
+testCase('a plain collector is unaffected by the zone scope', async () => {
+  seed();
+  const { subId, invoiceId, total } = makeInvoice('Plain', ZONE, 9, 2);
+  await post('/api/payments/collect', { invoice_id: invoiceId, subscriber_id: subId, amount: total }, col1Token);
+  const withZone = await get(`/api/collectors-routes/collectors/2/stats?month=9&year=2026&zone=${encodeURIComponent(ZONE)}`, adminToken);
+  const without = await get('/api/collectors-routes/collectors/2/stats?month=9&year=2026', adminToken);
+  assert.strictEqual(withZone.body.monthCollected, total, 'their own zone, so nothing changes');
+  assert.strictEqual(withZone.body.monthCollected, without.body.monthCollected);
 });
 
 async function main() {

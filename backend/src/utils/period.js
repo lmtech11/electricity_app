@@ -19,9 +19,29 @@ function collectionPeriod(d = new Date()) {
   const day = d.getDate();
   const month = d.getMonth() + 1;
   const year = d.getFullYear();
-  if (day >= 30) return { month, year };
+  if (day >= 26) return { month, year };
   const prev = new Date(year, month - 2, 1);
   return { month: prev.getMonth() + 1, year: prev.getFullYear() };
 }
 
-module.exports = { billingPeriod, collectionPeriod };
+/**
+ * The date window a collection month covers, as [start, end) strings ready to compare against a
+ * stored datetime.
+ *
+ * Money taken comes in after the reading, not during the month it belongs to: the office counts a
+ * receipt or debt settlement dated on the 26th or later against its own month, and one dated on the
+ * 25th or earlier against the month before. So September runs from 26 September through 25 October
+ * inclusive, and a debt closed today lands in September rather than in the calendar month.
+ */
+function collectionMonthRange(month, year) {
+  const m = parseInt(month, 10);
+  const y = parseInt(year, 10);
+  const pad = (n) => String(n).padStart(2, '0');
+  const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} 00:00:00`;
+  return {
+    start: fmt(new Date(y, m - 1, 26)),
+    end: fmt(new Date(y, m, 26)),
+  };
+}
+
+module.exports = { billingPeriod, collectionPeriod, collectionMonthRange };

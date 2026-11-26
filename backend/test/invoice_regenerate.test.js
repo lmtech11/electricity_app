@@ -232,6 +232,19 @@ async function main() {
       'the old debt is still open against a retired invoice');
   });
 
+  await check('regenerating a bill leaves an unrelated old debt of the period collectable', async () => {
+    clear();
+    const { invoiceId, subscriberId } = seed(400);
+    // 120 is somebody else's money that happens to fall in the same month. Reissuing the 400 bill
+    // used to settle every open debt of the period, so this 120 disappeared with nothing collected.
+    const realDebt = db().insert(
+      "INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, 120, 0, 9, 2026)",
+      [subscriberId]);
+    await post(`/invoices/${invoiceId}/regenerate`, adminToken);
+    assert.strictEqual(db().get('SELECT settled FROM debts WHERE id = ?', [realDebt]).settled, 0,
+      'an unrelated old debt was written off without taking any money');
+  });
+
   await check('the new invoice is readable through the normal route', async () => {
     clear();
     const { invoiceId } = seed(400);

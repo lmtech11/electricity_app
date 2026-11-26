@@ -2,6 +2,7 @@ const initSqlJs = require('sql.js');
 const fs = require('fs');
 const path = require('path');
 const { canonicalAmpere, CANONICAL_SINGLE_PHASE, CANONICAL_THREE_PHASE } = require('./utils/ampere');
+const { billingPeriod } = require('./utils/period');
 
 // The path is overridable so tests can run against a throwaway database instead of live data.
 const DB_PATH = process.env.ELECTRICITY_DB || path.join(__dirname, '..', 'electricity.db');
@@ -202,6 +203,12 @@ async function initDatabase() {
   // direction: an unlinked debt is treated as a genuine old debt that an invoice payment must not
   // touch, rather than as remainder that is safe to wipe.
   try { dbModule.run('ALTER TABLE debts ADD COLUMN invoice_id INTEGER REFERENCES invoices(id)'); } catch(e) {}
+  // A bill's remainder moved to the client's old debts (see lib/carry_over.js). The invoice remembers
+  // how much left it, and the debt which bill it came from, because invoice_id has to stay empty for
+  // the money to count as an old debt.
+  try { dbModule.run('ALTER TABLE invoices ADD COLUMN carried_amount REAL DEFAULT 0'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE invoices ADD COLUMN carried_at TEXT'); } catch(e) {}
+  try { dbModule.run('ALTER TABLE debts ADD COLUMN carried_from_invoice INTEGER REFERENCES invoices(id)'); } catch(e) {}
   // A zone row with a blank name is never a real zone. This migration used to treat the office
   // account's empty zone (users.zone = '') as a zone name, because '' passes "IS NOT NULL", and
   // inserted a nameless zone for it on the first boot after the office account was created. Drop
@@ -312,6 +319,33 @@ async function initDatabase() {
       created_at TEXT DEFAULT (datetime('now','localtime'))
     )
   `); } catch(e) {}
+
+  // Which billing period a subscriber is frozen for. subscribers.is_active can only answer
+  // "frozen in the period collectors are working in right now", so a screen showing a past month
+  // had no way to tell the difference: freezing someone today removed them from every already
+  // published month's totals as well. This table is the record; the column stays as a cache for
+  // the current period so every consumer that does not name a month keeps working unchanged.
+  try { dbModule.run(`
+    CREATE TABLE IF NOT EXISTS subscriber_freezes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subscriber_id INTEGER NOT NULL REFERENCES subscribers(id),
+      month INTEGER NOT NULL,
+      year INTEGER NOT NULL,
+      created_at TEXT DEFAULT (datetime('now','localtime')),
+      UNIQUE(subscriber_id, month, year)
+    )
+  `); } catch(e) {}
+  // Subscribers frozen before this table existed carry no period at all. They were frozen for
+  // whatever period was being worked, so seed them for the current billing period: every screen
+  // keeps showing exactly what it shows today, and history starts from here.
+  try {
+    const seedPeriod = billingPeriod();
+    dbModule.run(
+      'INSERT OR IGNORE INTO subscriber_freezes (subscriber_id, month, year) ' +
+      'SELECT id, ?, ? FROM subscribers WHERE is_active = 0',
+      [seedPeriod.month, seedPeriod.year]
+    );
+  } catch(e) {}
 
   try { dbModule.run(`
     CREATE TABLE IF NOT EXISTS pricing (

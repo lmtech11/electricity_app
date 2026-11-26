@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../database');
 const { auth } = require('../middleware/auth');
+const { collectionMonthRange } = require('../utils/period');
 
 const router = express.Router();
 
@@ -21,7 +22,7 @@ router.get('/stats', auth, (req, res) => {
     const activeSubscribers = db.get("SELECT COUNT(*) as count FROM subscribers WHERE zone = ? AND is_active = 1", [zone]).count;
     const collectorCount = db.get("SELECT COUNT(*) as count FROM users WHERE role = 'collector' AND zone = ?", [zone]).count;
     const monthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [zone, queryMonth, queryYear]
     );
     const openDebt = db.get("SELECT COALESCE(SUM(d.amount), 0) as total FROM debts d JOIN subscribers s ON d.subscriber_id = s.id WHERE s.zone = ? AND d.settled = 0", [zone]).total;
@@ -34,7 +35,8 @@ router.get('/stats', auth, (req, res) => {
     );
     const mq = ('0' + queryMonth).slice(-2);
     const pq = ('0' + prevMonth).slice(-2);
-    const monthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?", [zone, mq, String(queryYear)]).total;
+    const debtWindow1 = collectionMonthRange(queryMonth, queryYear);
+    const monthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND ds.settled_at >= ? AND ds.settled_at < ?", [zone, debtWindow1.start, debtWindow1.end]).total;
     // "Collected this month" counts money taken against this month's invoices only. Debt that
     // customers paid off is reported separately as settledDebtIncome, because it belongs to an
     // earlier period: adding it here made a month that collected nothing read as if it had
@@ -73,7 +75,7 @@ router.get('/dashboard/stats', auth, (req, res) => {
     const collectorCount = db.get("SELECT COUNT(*) as count FROM users WHERE role = 'collector' AND zone = ?", [zone]).count;
     const collectorStats = db.all(
       `SELECT u.id, u.name, u.zone as collector_zone, COUNT(DISTINCT s.id) as subscriber_count,
-        COALESCE(SUM(i.total), 0) as invoices_total, COALESCE(SUM(i.paid), 0) as collected
+        COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as invoices_total, COALESCE(SUM(i.paid), 0) as collected
       FROM users u LEFT JOIN subscribers s ON s.zone = u.zone AND s.is_active = 1
       LEFT JOIN readings r ON r.collector_id = u.id AND r.month = ? AND r.year = ?
       LEFT JOIN invoices i ON i.reading_id = r.id AND i.superseded_by IS NULL
@@ -92,7 +94,7 @@ router.get('/dashboard/stats', auth, (req, res) => {
     let prevYear = queryYear;
     if (prevMonth < 1) { prevMonth = 12; prevYear = queryYear - 1; }
     const monthCollection = db.get(
-      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
+      'SELECT COALESCE(SUM(i.paid), 0) as collected, COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as total FROM invoices i JOIN readings r ON i.reading_id = r.id JOIN subscribers s ON i.subscriber_id = s.id WHERE s.zone = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [zone, queryMonth, queryYear]
     );
     const lastMonthCollection = db.get(
@@ -102,7 +104,8 @@ router.get('/dashboard/stats', auth, (req, res) => {
     const openDebt = db.get("SELECT COALESCE(SUM(amount), 0) as total FROM debts d JOIN subscribers s ON d.subscriber_id = s.id WHERE s.zone = ? AND d.settled = 0", [zone]).total;
     const mq = ('0' + queryMonth).slice(-2);
     const pq = ('0' + prevMonth).slice(-2);
-    const monthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND strftime('%m', ds.settled_at) = ? AND strftime('%Y', ds.settled_at) = ?", [zone, mq, String(queryYear)]).total;
+    const debtWindow2 = collectionMonthRange(queryMonth, queryYear);
+    const monthDebtIncome = db.get("SELECT COALESCE(SUM(ds.amount), 0) as total FROM debt_settlements ds JOIN subscribers s ON ds.subscriber_id = s.id WHERE s.zone = ? AND ds.settled_at >= ? AND ds.settled_at < ?", [zone, debtWindow2.start, debtWindow2.end]).total;
     res.json({
       activeSubscribers, collectorCount,
       collectorStats, recentInvoices,

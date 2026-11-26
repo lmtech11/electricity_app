@@ -163,6 +163,43 @@ testCase('corrected month invoice is recomputed too', async () => {
   assert.strictEqual(invoiceFor(readAt(3).id).total, 1000 + 70 * 5);
 });
 
+testCase('a correction does not turn a bill remainder into a second, standalone old debt', async () => {
+  // The production report: subscriber 5076 was shown an invoice of 14.50 and, on the same card, an
+  // old debt of 14.50, so the bill was charged twice. The correction wrote a fresh debt row for the
+  // month and left it unlinked, and an unlinked row is what the card shows as دين سابق.
+  seed();
+  addInvoice(readAt(3).id, 14.5, 0);
+  const res = await put({ old_reading: 230, new_reading: 300 });
+  assert.strictEqual(res.status, 200);
+
+  const invoice = invoiceFor(readAt(3).id);
+  const rows = getDb().all(
+    'SELECT amount, settled, invoice_id FROM debts WHERE subscriber_id = 1 AND original_month = 3 AND original_year = 2026');
+  assert.strictEqual(rows.length, 1, `the bill's remainder produced ${rows.length} debt rows: ${JSON.stringify(rows)}`);
+  assert.strictEqual(rows[0].amount, invoice.remaining, 'the debt does not match what the bill owes');
+  assert.strictEqual(rows[0].invoice_id, invoice.id,
+    'the remainder is unlinked, so it is also counted as an old debt and the bill is charged twice');
+});
+
+testCase('a correction leaves a genuine old debt of the same month alone', async () => {
+  // Same month, different money: 300 was really owed from earlier and must still be chased as itself.
+  seed();
+  addInvoice(readAt(3).id, 1350, 0);
+  const oldDebtId = getDb().insert(
+    'INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (1, 300, 0, 3, 2026)');
+  const res = await put({ old_reading: 230, new_reading: 300 });
+  assert.strictEqual(res.status, 200);
+
+  const oldDebt = getDb().get('SELECT amount, settled, invoice_id FROM debts WHERE id = ?', [oldDebtId]);
+  assert.strictEqual(oldDebt.amount, 300, "an unrelated old debt was overwritten with the bill's remainder");
+  assert.strictEqual(oldDebt.settled, 0, 'an unrelated old debt was settled by a correction');
+  assert.strictEqual(oldDebt.invoice_id, null, 'an unrelated old debt was adopted by the bill');
+
+  const own = getDb().get('SELECT amount, invoice_id FROM debts WHERE invoice_id = ?', [invoiceFor(readAt(3).id).id]);
+  assert.ok(own, "the bill's own remainder has no debt row");
+  assert.strictEqual(own.amount, invoiceFor(readAt(3).id).remaining);
+});
+
 testCase('audit records the before/after starting counter', async () => {
   seed();
   await put({ old_reading: 230, new_reading: 300, reason: 'خطأ في العداد السابق' });

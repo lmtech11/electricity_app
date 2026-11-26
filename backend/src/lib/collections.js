@@ -88,4 +88,42 @@ function recordCollection(db, { invoiceId, subscriberId, collectorId, amount, so
   );
 }
 
-module.exports = { getOfficeId, accountIdFor, recordCollection, toNum, OFFICE_NAME };
+/**
+ * The repeat window in seconds. Kept tiny: it only needs to cover a double tap, not two genuine
+ * payments. Set RECEIPT_DEDUP_SECONDS=0 to switch the guard off (the test suites that deliberately
+ * record two identical part-payments back to back do this).
+ */
+function receiptDedupSeconds() {
+  const raw = process.env.RECEIPT_DEDUP_SECONDS;
+  if (raw === undefined || raw === '') return 5;
+  const n = parseInt(raw, 10);
+  return isNaN(n) ? 5 : Math.max(0, n);
+}
+
+/**
+ * True when the same collector is about to book the same amount against the same subscriber (and
+ * invoice, when there is one) within [seconds] of the previous receipt.
+ *
+ * This is a safety net for a repeated tap, not a business rule: the collector's app blocks re-entry
+ * while a payment is in flight, but receipts still arrived in identical pairs seconds apart, so the
+ * server refuses the obvious repeat rather than booking the money twice.
+ */
+function recentDuplicateCollect(db, { invoiceId, subscriberId, collectorId, amount, seconds }) {
+  const window = seconds == null ? receiptDedupSeconds() : seconds;
+  if (window <= 0) return false;
+  const cond = invoiceId == null ? 'invoice_id IS NULL' : 'invoice_id = ?';
+  const params = invoiceId == null
+    ? [collectorId, subscriberId, amount, `-${window} seconds`]
+    : [collectorId, subscriberId, amount, invoiceId, `-${window} seconds`];
+  const row = db.get(
+    `SELECT id FROM receipt_payments
+      WHERE collector_id = ? AND subscriber_id = ? AND amount = ?
+        AND ${cond}
+        AND paid_at >= datetime('now', 'localtime', ?)
+      LIMIT 1`,
+    params
+  );
+  return !!row;
+}
+
+module.exports = { getOfficeId, accountIdFor, recordCollection, recentDuplicateCollect, toNum, OFFICE_NAME };

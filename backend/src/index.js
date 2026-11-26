@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const { initDatabase } = require('./database');
+const { scheduleCarryOver } = require('./lib/carry_over');
 
 const authRoutes = require('./routes/auth');
 const { compressJson } = require('./middleware/compress');
@@ -93,6 +94,8 @@ async function main() {
     db.insert("INSERT INTO users (name, phone, role, password) VALUES (?, ?, ?, ?)", ['مدير النظام', '03900705', 'admin', 'Faysal@2026']);
     console.log('Admin user created: phone=03900705, password=Faysal@2026');
   }
+
+  scheduleCarryOver(db);
 
   const app = express();
   const PORT = process.env.PORT || 3000;

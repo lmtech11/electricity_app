@@ -1,8 +1,9 @@
 const express = require('express');
 const { getDb } = require('../database');
-const { auth } = require('../middleware/auth');
+const { auth, adminOnly } = require('../middleware/auth');
 const { billingPeriod } = require('../utils/period');
 const { findPricing } = require('../lib/pricing');
+const { resolvePeriod, notFrozenSql, frozenSet, isFrozenFor, applyFreeze, cacheFrozenNow } = require('../lib/freeze');
 const multer = require('multer');
 const XLSX = require('xlsx');
 const fs = require('fs');
@@ -289,17 +290,26 @@ function castDebt(d) {
 router.get('/', auth, (req, res) => {
   try {
     const db = getDb();
-    const { zone, status, search, neighborhood } = req.query;
+    const { zone, status, search, neighborhood, month, year } = req.query;
+    // Which month the caller means. With none, the current billing period, so callers that never
+    // knew about freezes (the collector app, older clients) see exactly what they saw before.
+    const current = billingPeriod();
+    const period = resolvePeriod(month, year);
+    const frozenSql = notFrozenSql('s', period, current);
     let where = ' WHERE 1=1';
     const params = [];
     if (zone) { where += ' AND s.zone = ?'; params.push(zone); }
-    if (status === 'active') { where += ' AND s.is_active = 1'; }
-    if (status === 'inactive') { where += ' AND s.is_active = 0'; }
+    if (status === 'active') { where += ' AND (' + frozenSql + ')'; params.push(period.month, period.year); }
+    if (status === 'inactive') { where += ' AND NOT (' + frozenSql + ')'; params.push(period.month, period.year); }
     if (status === 'debt') { where += ' AND s.id IN (SELECT DISTINCT subscriber_id FROM debts d WHERE d.settled = 0)'; }
     if (search) { where += ' AND s.name LIKE ?'; params.push(`%${search}%`); }
     if (neighborhood) { where += ' AND s.neighborhood LIKE ?'; params.push(`%${neighborhood}%`); }
 
-    res.json(loadSubscriberList(db, where, params, ' ORDER BY s.name', false, null));
+    const rows = loadSubscriberList(db, where, params, ' ORDER BY s.name', false, null);
+    // Return is_active for the asked-for month rather than for "now", so the client's status tabs
+    // and its bulk actions both line up with the period it is displaying.
+    const frozen = frozenSet(db, period);
+    res.json(rows.map(r => ({ ...r, is_active: isFrozenFor(r, frozen, period, current) ? 0 : 1 })));
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -319,7 +329,11 @@ router.get('/zone/:zone', auth, (req, res) => {
         params.push(...hoods);
       }
     }
-    res.json(loadSubscriberList(db, where, params, ' ORDER BY s.name', true, billingPeriod()));
+    const rows = loadSubscriberList(db, where, params, ' ORDER BY s.name', true, billingPeriod());
+    // The roster is always about the period being read, never about a month someone picked.
+    const period = billingPeriod();
+    const frozen = frozenSet(db, period);
+    res.json(rows.map(r => ({ ...r, is_active: isFrozenFor(r, frozen, period, period) ? 0 : 1 })));
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -343,33 +357,19 @@ router.get('/totals', auth, (req, res) => {
     const { zone, month, year } = req.query;
     const m = parseInt(month, 10);
     const y = parseInt(year, 10);
-    let sql = 'SELECT s.id, s.zone, s.ampere, s.monthly_rate FROM subscribers s WHERE s.is_active = 1';
-    const params = [];
-    if (zone) { sql += ' AND s.zone = ?'; params.push(zone); }
-    const subs = db.all(sql, params);
-    // One pricing lookup for the whole page instead of one per subscriber.
-    const pricing = pricingIndex(db);
-    let fee = 0;
-    for (const s of subs) {
-      const rate = pricing.get(pricingZoneOf(s.zone) + '|' + ampToStr(s.ampere));
-      fee += rate === undefined ? toNum(s.monthly_rate) : rate;
-    }
-    // الكيلوات المستهلكة must follow what the collector actually recorded, not stay 0 just
-    // because no month/year was requested. With no period, fall back to the newest period
-    // that has readings; also expose the all-time total.
-    let consumption = 0;
-    let withReadings = 0;
-    let cumulative = 0;
-    const scope = ' FROM readings r JOIN subscribers s ON r.subscriber_id = s.id WHERE s.is_active = 1';
+    const current = billingPeriod();
+    const requested = m >= 1 && m <= 12 && y > 2000;
     const scopeZone = zone ? ' AND s.zone = ?' : '';
     const scopeArgs = zone ? [zone] : [];
-    cumulative = toNum(db.get('SELECT COALESCE(SUM(r.consumption), 0) as c' + scope + scopeZone, scopeArgs).c);
+    // The all-time figure and the "which period has data" probe still follow the roster as it
+    // stands: they describe facts already recorded, not who is frozen for the month on screen.
+    const scope = ' FROM readings r JOIN subscribers s ON r.subscriber_id = s.id WHERE s.is_active = 1';
+    const cumulative = toNum(db.get('SELECT COALESCE(SUM(r.consumption), 0) as c' + scope + scopeZone, scopeArgs).c);
 
-    let cm = m;
-    let cy = y;
+    let cm = requested ? m : null;
+    let cy = requested ? y : null;
     if (!cm || !cy) {
       // Default to the current billing period (the one collectors are reading into).
-      const current = billingPeriod();
       const hasCurrent = db.get(
         'SELECT 1 as ok' + scope + ' AND r.month = ? AND r.year = ?' + scopeZone + ' LIMIT 1',
         [current.month, current.year, ...scopeArgs]
@@ -383,11 +383,38 @@ router.get('/totals', auth, (req, res) => {
         if (latest) { cm = latest.m; cy = latest.y; }
       }
     }
-    if (cm && cy) {
-      const row = db.get('SELECT COALESCE(SUM(r.consumption), 0) as c, COUNT(*) as n' + scope + ' AND r.month = ? AND r.year = ?' + scopeZone, [cm, cy, ...scopeArgs]);
-      consumption = toNum(row.c);
-      withReadings = row.n;
+    if (!cm || !cy) { cm = current.month; cy = current.year; }
+    const period = { month: cm, year: cy };
+
+    // Everything from here on is scoped to that one period. Freezing a subscriber for another
+    // month used to remove them from this month's figures too, which is the bleed.
+    const periodActive = notFrozenSql('s', period, current);
+    const subs = db.all(
+      'SELECT s.id, s.zone, s.ampere, s.monthly_rate FROM subscribers s WHERE 1=1' +
+      scopeZone + ' AND (' + periodActive + ')',
+      [...scopeArgs, period.month, period.year]
+    );
+    // One pricing lookup for the whole page instead of one per subscriber.
+    const pricing = pricingIndex(db);
+    let fee = 0;
+    for (const s of subs) {
+      const rate = pricing.get(pricingZoneOf(s.zone) + '|' + ampToStr(s.ampere));
+      fee += rate === undefined ? toNum(s.monthly_rate) : rate;
     }
+
+    // الكيلوات المستهلكة must follow what the collector actually recorded, not stay 0 just
+    // because no month/year was requested. With no period, fall back to the newest period
+    // that has readings; also expose the all-time total.
+    let consumption = 0;
+    let withReadings = 0;
+    const row = db.get(
+      'SELECT COALESCE(SUM(r.consumption), 0) as c, COUNT(*) as n' +
+      ' FROM readings r JOIN subscribers s ON r.subscriber_id = s.id WHERE (' + periodActive + ')' +
+      ' AND r.month = ? AND r.year = ?' + scopeZone,
+      [period.month, period.year, cm, cy, ...scopeArgs]
+    );
+    consumption = toNum(row.c);
+    withReadings = row.n;
     const round2 = (v) => Math.round(v * 100) / 100;
     res.json({
       counted: subs.length,
@@ -500,7 +527,7 @@ router.post('/', auth, (req, res) => {
 router.put('/bulk-status', auth, (req, res) => {
   try {
     const db = getDb();
-    const { ids, is_active } = req.body;
+    const { ids, is_active, month, year } = req.body;
     if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500) {
       return res.status(400).json({ error: 'قائمة المشتركين مطلوبة' });
     }
@@ -508,12 +535,15 @@ router.put('/bulk-status', auth, (req, res) => {
       return res.status(400).json({ error: 'الحالة مطلوبة' });
     }
     const statusVal = is_active ? 1 : 0;
+    // The freeze applies to the month the caller is looking at. With no month given it means the
+    // period being collected right now, which is what every older client means by "frozen".
+    const period = resolvePeriod(month, year);
     for (const id of ids) {
       const n = parseInt(id, 10);
       if (isNaN(n)) continue;
-      db.run('UPDATE subscribers SET is_active = ? WHERE id = ?', [statusVal, n]);
+      applyFreeze(db, n, statusVal === 0, period);
     }
-    res.json({ success: true, updated: ids.length, is_active: statusVal });
+    res.json({ success: true, updated: ids.length, is_active: statusVal, month: period.month, year: period.year });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -548,7 +578,6 @@ router.put('/:id', auth, (req, res) => {
     if (zone !== undefined) { put('zone', zone); put('zone_id', zoneId); }
       if (ampere !== undefined) put('ampere', normAmpere(ampere) || '10A');
     if (monthly_rate !== undefined) put('monthly_rate', monthly_rate);
-    if (is_active !== undefined) put('is_active', is_active ?? 1);
     if (neighborhood !== undefined) put('neighborhood', neighborhood || '');
     if (initial_reading !== undefined) put('initial_reading', toNum(initial_reading));
     if (meter_number !== undefined) put('meter_number', meter_number || '');
@@ -556,6 +585,9 @@ router.put('/:id', auth, (req, res) => {
     if (sets.length > 0) {
       db.run('UPDATE subscribers SET ' + sets.join(', ') + ' WHERE id = ?', [...params, id]);
     }
+    // Explicit on/off is not month scoped: تفعيل brings the subscriber back everywhere and
+    // تعطيل takes them out of the period being worked, so the freeze record follows the column.
+    if (is_active !== undefined) cacheFrozenNow(db, parseInt(id, 10), !is_active);
     res.json({ message: 'تم التحديث' });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
@@ -569,6 +601,53 @@ router.put('/:id/phone', auth, (req, res) => {
     if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
     db.run('UPDATE subscribers SET phone = ? WHERE id = ?', [String(phone || '').trim(), id]);
     res.json({ message: 'تم تحديث رقم الهاتف', phone: String(phone || '').trim() });
+  } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
+});
+
+/**
+ * Admin-only "تصفير العداد": sets the running meter counter back to zero.
+ *
+ * The collector app derives the next reading's "العداد السابق" from the newest reading's
+ * new_reading (or initial_reading when the meter has never been read), so zeroing the counter means
+ * setting initial_reading to 0 and, when a reading already exists, setting that reading's counter to
+ * 0 as the new baseline.
+ *
+ * The already-billed amount is deliberately left alone: consumption, amount_due, the linked invoice
+ * and any debt are not recomputed, because the periods before the reset were really consumed and
+ * already charged. Only the baseline the next reading starts from changes.
+ */
+router.put('/:id/reset-counter', auth, adminOnly, (req, res) => {
+  try {
+    const db = getDb();
+    const id = req.params.id;
+    const sub = db.get('SELECT * FROM subscribers WHERE id = ?', [id]);
+    if (!sub) return res.status(404).json({ error: 'المشترك غير موجود' });
+
+    db.run('UPDATE subscribers SET initial_reading = 0 WHERE id = ?', [id]);
+
+    const latest = db.get(
+      'SELECT * FROM readings WHERE subscriber_id = ? ORDER BY year DESC, month DESC, id DESC LIMIT 1',
+      [id]
+    );
+
+    if (latest) {
+      const prevOld = Number(latest.old_reading) || 0;
+      db.run('UPDATE readings SET old_reading = 0, new_reading = 0 WHERE id = ?', [latest.id]);
+      db.insert(
+        `INSERT INTO reading_corrections
+            (reading_id, subscriber_id, old_reading, new_reading, old_consumption, new_consumption, reason, corrected_by, corrected_by_name, invoice_adjusted, was_old_reading, now_old_reading)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [latest.id, Number(id), Number(latest.new_reading) || 0, 0,
+          Number(latest.consumption) || 0, Number(latest.consumption) || 0,
+          'تصفير العداد', req.user.id, req.user.name || null, 0, prevOld, 0]
+      );
+    }
+
+    res.json({
+      message: 'تم تصفير العداد',
+      initial_reading: 0,
+      reset_reading_id: latest ? latest.id : null,
+    });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
@@ -587,14 +666,14 @@ router.delete('/:id', auth, (req, res) => {
 
 router.put('/:id/deactivate', auth, (req, res) => {
   try {
-    getDb().run('UPDATE subscribers SET is_active = 0 WHERE id = ?', [req.params.id]);
+    cacheFrozenNow(getDb(), parseInt(req.params.id, 10), true);
     res.json({ message: 'تم التعطيل' });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
 router.put('/:id/activate', auth, (req, res) => {
   try {
-    getDb().run('UPDATE subscribers SET is_active = 1 WHERE id = ?', [req.params.id]);
+    cacheFrozenNow(getDb(), parseInt(req.params.id, 10), false);
     res.json({ message: 'تم التفعيل' });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });

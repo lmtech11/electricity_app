@@ -2,6 +2,7 @@ const express = require('express');
 const { getDb } = require('../database');
 const { auth, adminOnly } = require('../middleware/auth');
 const { getOfficeId } = require('../lib/collections');
+const { collectionMonthRange } = require('../utils/period');
 
 const router = express.Router();
 
@@ -39,7 +40,7 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
   try {
     const db = getDb();
     const { id } = req.params;
-    const { month, year } = req.query;
+    const { month, year, zone } = req.query;
     const now = new Date();
     const utc = now.getTime() + now.getTimezoneOffset() * 60000;
     const ln = new Date(utc + 3 * 3600000);
@@ -49,11 +50,20 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
     const collector = db.get("SELECT id, name, phone, zone, is_office FROM users WHERE id = ? AND role = 'collector'", [id]);
     if (!collector) return res.status(404).json({ error: 'الجابي غير موجود' });
 
-    const zoneCount = db.get('SELECT COUNT(*) as count FROM subscribers WHERE zone = ? AND is_active = 1', [collector.zone]).count;
+    // The office account holds receipts from every zone, and it is deliberately listed under each
+    // one so it is never lost from a zone's screen. Without a zone predicate on the month's figures
+    // its whole month -- both zones' money -- was reported under Barouk and again under Baissour.
+    // So when a screen names a zone, the month's money is that zone's only. Account-wide figures
+    // (the balance) are left alone: they are one cash account and do not change by which zone asks.
+    const scopeZone = zone || collector.zone;
+    const zoneScoped = zone ? ' AND s.zone = ?' : '';
+    const zoneScopedParams = zone ? [zone] : [];
+
+    const zoneCount = db.get('SELECT COUNT(*) as count FROM subscribers WHERE zone = ? AND is_active = 1', [scopeZone]).count;
 
     // The office spans every zone, so it gets the whole subscriber base rather than one zone.
     const invoicesTotal = db.get(
-      'SELECT COALESCE(SUM(i.total), 0) as total, COALESCE(SUM(i.paid), 0) as paid FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.collector_id = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
+      'SELECT COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as total, COALESCE(SUM(i.paid), 0) as paid FROM invoices i JOIN readings r ON i.reading_id = r.id WHERE r.collector_id = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL',
       [id, queryMonth, queryYear]
     );
 
@@ -61,9 +71,10 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
     // than on readings.collector_id, so money is credited to whoever actually took it.
     //
     // The paid_at arm is what catches a receipt with no reading behind it, i.e. a debt settlement.
-    // Both of its parameters must be bound as text: strftime returns text, and SQLite never equates
-    // an INTEGER to a TEXT, so binding the year as a number made that arm silently match nothing and
-    // debt collections were missing from the account page.
+    // It follows the collection window rather than the calendar month, so a debt closed on the 1st
+    // to the 25th is counted against the month before, the way the office settles its books. The
+    // reading arm keeps an invoice receipt on the month its reading was taken.
+    const collectionWindow = collectionMonthRange(queryMonth, queryYear);
     const receipts = db.all(
       `SELECT rp.id, rp.amount, rp.source, rp.note, rp.paid_at, rp.subscriber_id,
               s.name as subscriber_name, s.meter_number, r.month, r.year, r.date as reading_date,
@@ -79,9 +90,10 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
        LEFT JOIN invoices i ON rp.invoice_id = i.id
        LEFT JOIN readings r ON i.reading_id = r.id
        WHERE rp.collector_id = ?
-         AND ((r.month = ? AND r.year = ?) OR (strftime('%m', rp.paid_at) = ? AND strftime('%Y', rp.paid_at) = ?))
+         AND ((r.month = ? AND r.year = ?) OR (rp.paid_at >= ? AND rp.paid_at < ?))
+         ${zoneScoped}
        ORDER BY rp.paid_at DESC, rp.id DESC`,
-      [id, queryMonth, queryYear, String(queryMonth).padStart(2, '0'), String(queryYear)]
+      [id, queryMonth, queryYear, collectionWindow.start, collectionWindow.end, ...zoneScopedParams]
     );
 
     const monthCollected = receipts.reduce((sum, r) => sum + toNum(r.amount), 0);
@@ -94,10 +106,12 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
     const debtCollected = monthCollected - invoiceCollected;
 
     const monthInvoices = db.get(
-      `SELECT COALESCE(SUM(i.total), 0) as total
+      `SELECT COALESCE(SUM(i.total + COALESCE(i.carried_amount, 0)), 0) as total
        FROM invoices i JOIN readings r ON i.reading_id = r.id
-       WHERE r.collector_id = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL`,
-      [id, queryMonth, queryYear]
+       JOIN subscribers s ON i.subscriber_id = s.id
+       WHERE r.collector_id = ? AND r.month = ? AND r.year = ? AND i.superseded_by IS NULL
+       ${zoneScoped}`,
+      [id, queryMonth, queryYear, ...zoneScopedParams]
     );
 
     const debtTotal = db.get(
@@ -105,7 +119,7 @@ router.get('/collectors/:id/stats', auth, (req, res) => {
        FROM debts d
        JOIN subscribers s ON d.subscriber_id = s.id
        WHERE s.zone = ? AND d.settled = 0`,
-      [collector.zone]
+      [scopeZone]
     ).total;
 
     // Balance: opening balance + money this account collected (all time) - money settled by admin
@@ -186,8 +200,10 @@ router.post('/collectors/:id/receive', auth, adminOnly, (req, res) => {
     const amount = Number(req.body.amount);
     if (isNaN(amount) || amount <= 0) return res.status(400).json({ error: 'المبلغ غير صالح' });
     const note = (req.body.note || '').toString().trim();
-    db.insert("INSERT INTO collector_settlements (collector_id, amount, note, received_at) VALUES (?, ?, ?, datetime('now','+3 hours'))", [id, amount, note]);
-    res.json({ message: 'تم استلام المبلغ', amount });
+    const settlementId = db.insert("INSERT INTO collector_settlements (collector_id, amount, note, received_at) VALUES (?, ?, ?, datetime('now','+3 hours'))", [id, amount, note]);
+    // The id comes back so the screen can offer "تراجع" straight away: a تسوية is almost always
+    // discovered as a mistake within seconds, while the admin is still looking at it.
+    res.json({ message: 'تم استلام المبلغ', amount, id: settlementId });
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 

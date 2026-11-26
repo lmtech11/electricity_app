@@ -154,11 +154,12 @@ async function main() {
   await check('a debt raised by an earlier partial payment is cleared when the bill is forgiven', async () => {
     clear();
     const { invoiceId } = seedInvoice(400);
-    // Part paid, leaving a debt, then the office forgives the rest.
+    // Part paid, leaving the rest as this bill's own remainder. A partial payment records it against
+    // the invoice, so forgiving the bill clears that row.
     db().run("UPDATE invoices SET paid = 100, remaining = 300 WHERE id = ?", [invoiceId]);
     const debtId = db().insert(
-      "INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, 300, 0, 9, 2026)",
-      [db().get('SELECT subscriber_id FROM invoices WHERE id = ?', [invoiceId]).subscriber_id]);
+      "INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year, invoice_id) VALUES (?, 300, 0, 9, 2026, ?)",
+      [db().get('SELECT subscriber_id FROM invoices WHERE id = ?', [invoiceId]).subscriber_id, invoiceId]);
 
     db().run("UPDATE invoices SET paid = 0, remaining = 0, status = 'paid' WHERE id = ?", [invoiceId]);
     const res = await post(`/invoices/${invoiceId}/close`, adminToken, { amount: 0 });
@@ -166,6 +167,23 @@ async function main() {
     assert.strictEqual(res.status, 200);
     assert.strictEqual(db().get('SELECT settled FROM debts WHERE id = ?', [debtId]).settled, 1,
       'the debt is still open after the bill was forgiven');
+  });
+
+  await check('forgiving a bill leaves a genuine old debt of the same month open', async () => {
+    clear();
+    const { invoiceId, subscriberId } = seedInvoice(400);
+    // This is the bug that duplicated bills: an old debt that merely shares the month was settled
+    // along with the bill, so money nobody had collected was quietly written off.
+    const oldDebtId = db().insert(
+      "INSERT INTO debts (subscriber_id, amount, settled, original_month, original_year) VALUES (?, 75, 0, 9, 2026)",
+      [subscriberId]);
+
+    db().run("UPDATE invoices SET paid = 0, remaining = 0, status = 'paid' WHERE id = ?", [invoiceId]);
+    const res = await post(`/invoices/${invoiceId}/close`, adminToken, { amount: 0 });
+
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(db().get('SELECT settled FROM debts WHERE id = ?', [oldDebtId]).settled, 0,
+      "an old debt nobody had paid was settled by forgiving a different bill");
   });
 
   await check('an ordinary invoice still closes and still books the money', async () => {
