@@ -9,6 +9,7 @@ import '../models/subscriber.dart';
 import '../services/api_service.dart';
 import '../services/printer_service.dart';
 import '../services/sync_service.dart';
+import '../utils/money.dart';
 import 'settings_screen.dart';
 
 String _formatLBP(double usdAmount, double exchangeRate) {
@@ -71,10 +72,13 @@ class _CollectScreenState extends State<CollectScreen> {
   // Which old debts each receipt covered, so the printout can itemise "دين قديم" by month.
   List<({double amount, int originalMonth})> _debtLinesAtPayment = const [];
 
-  double get _invoiceRemaining => _invoiceExists ? (_total - _paidAmount()).clamp(0, _total).toDouble() : 0;
-  double get _installDue => (!_installPaid && _installValue > 0) ? _installValue : 0;
+  double get _invoiceRemaining => _invoiceExists ? round2((_total - _paidAmount()).clamp(0, _total)) : 0;
+  double get _installDue => (!_installPaid && _installValue > 0) ? round2(_installValue) : 0;
   bool get _hasExtraDue => _invoiceExists && (_totalDebt > 0 || _installDue > 0);
-  double get _combinedDue => _invoiceRemaining + _totalDebt + _installDue;
+  // Summed in cents, because this is the exact figure the collector is told to type and the server
+  // compares against its own rounded total. Adding the parts unrounded is what produced the report
+  // of being told 43.85 was more than the amount due.
+  double get _combinedDue => round2(_invoiceRemaining + _totalDebt + _installDue);
   bool get _showCombinedBreakdown => _usedCombined ? (_debtAtPayment > 0 || _installAtPayment > 0) : _hasExtraDue;
   double get _debtForReceipt => _usedCombined ? _debtAtPayment : _totalDebt;
   double get _installForReceipt => _usedCombined ? _installAtPayment : _installDue;
@@ -122,7 +126,7 @@ class _CollectScreenState extends State<CollectScreen> {
         setState(() {
           _invoiceExists = true;
           _total = (_invoice!['total'] as num).toDouble();
-          _remaining = _total - ((_invoice!['paid'] as num?)?.toDouble() ?? 0);
+          _remaining = round2(_total - ((_invoice!['paid'] as num?)?.toDouble() ?? 0));
           _printed = (_invoice!['printed'] as num?)?.toInt() == 1;
           _printedAt = _invoice!['printed_at'] as String?;
           _loadingInvoice = false;
@@ -165,7 +169,9 @@ class _CollectScreenState extends State<CollectScreen> {
       if (!mounted) return;
       setState(() {
         _debts = debts;
-        _totalDebt = debts.fold<double>(0, (sum, d) => sum + ((d['amount'] ?? 0).toDouble()));
+        // Added up in cents, so the arrears figure matches the server's total to the cent rather than
+        // drifting by a fraction of one.
+        _totalDebt = round2(debts.fold<double>(0, (sum, d) => sum + ((d['amount'] ?? 0).toDouble())));
         _paidDebt = ((data['paid'] as num?)?.toDouble() ?? 0);
         _loadingDebts = false;
       });
@@ -179,12 +185,25 @@ class _CollectScreenState extends State<CollectScreen> {
     }
   }
 
+  /// The old debts as receipt lines, so a print made before the payment still itemises each month
+  /// instead of showing one unexplained figure - or none at all.
+  List<({double amount, int originalMonth})> _debtLinesOf(List<dynamic> debts) => [
+        for (final d in debts)
+          (
+            amount: ((d['amount'] ?? 0) as num).toDouble(),
+            originalMonth: ((d['original_month'] ?? 0) as num).toInt(),
+          ),
+      ];
+
   /// Settles [amount] against the outstanding debt.
   ///
   /// The caller decides the amount: تسوية passes the whole remaining total, تسوية جزئية passes
   /// whatever the customer paid. Keeping the amount out of a shared text box is what stops the two
   /// buttons disagreeing about how much is actually being collected.
   Future<void> _payDebt(double amount) async {
+    // A second tap before the button rebuilds would enqueue a second settlement, and the two would
+    // be sent with different op ids, so the server would book both. Re-entry is refused here.
+    if (_saving) return;
     if (amount <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أدخل مبلغاً صحيحاً'), backgroundColor: Colors.red));
       return;
@@ -291,27 +310,29 @@ class _CollectScreenState extends State<CollectScreen> {
   }
 
   void _calculate() {
-    final paid = double.tryParse(_paidController.text) ?? 0;
+    final paid = double.tryParse(_paidController.text.trim().replaceAll(',', '')) ?? 0;
     final existingPaid = (_invoice?['paid'] as num?)?.toDouble() ?? 0;
-    final dueNow = _hasExtraDue ? _combinedDue : (_total - existingPaid);
+    final dueNow = _hasExtraDue ? _combinedDue : round2(_total - existingPaid);
     final realRemaining = dueNow - paid;
     setState(() {
-      _remaining = realRemaining.clamp(0, _total + _totalDebt + _installDue);
+      _remaining = round2(realRemaining.clamp(0, _total + _totalDebt + _installDue));
       _paymentError = dueNow < 0.005
           ? 'الفاتورة مدفوعة بالكامل'
-          : (paid > dueNow + 0.005 ? 'المبلغ المدفوع أكبر من المبلغ المستحق' : null);
+          : (moneyExceeds(paid, dueNow) ? 'المبلغ المدفوع أكبر من المبلغ المستحق' : null);
     });
   }
 
   Future<void> _confirm() async {
-    final amount = double.tryParse(_paidController.text);
+    // Same re-entry guard as _payDebt: a double tap used to queue the same payment twice.
+    if (_saving) return;
+    final amount = double.tryParse(_paidController.text.trim().replaceAll(',', ''));
     final existingPaid = (_invoice?['paid'] as num?)?.toDouble() ?? 0;
-    final dueNow = _hasExtraDue ? _combinedDue : (_total - existingPaid);
+    final dueNow = _hasExtraDue ? _combinedDue : round2(_total - existingPaid);
     if (amount == null || amount <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى إدخال مبلغ صحيح'), backgroundColor: Colors.red));
       return;
     }
-    if (amount > dueNow + 0.005) {
+    if (moneyExceeds(amount, dueNow)) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ المدفوع لا يمكن أن يكون أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
       return;
     }
@@ -344,17 +365,22 @@ class _CollectScreenState extends State<CollectScreen> {
         }
         if (result == null) {
           // Queued offline: reflect the payment locally so the collector can move on.
-          final invoicePart = min(amount, _invoiceRemaining);
-          final toDebt = amount - invoicePart;
+          // The server takes the old debts first (oldest first), then the invoice, then the
+          // installation, so the local mirror has to do the same or the receipt it shows disagrees
+          // with what the server will record when the queue drains.
+          final toDebt = min(amount, _totalDebt);
+          final afterDebt = amount - toDebt;
+          final invoicePart = min(afterDebt, _invoiceRemaining);
+          final afterInvoice = afterDebt - invoicePart;
           setState(() {
             _usedCombined = true;
             _debtAtPayment = debtDue;
             _installAtPayment = installDueLoc;
             _combinedDueAtPayment = dueAtPayment;
-            _remainingAtPayment = max(0, dueAtPayment - amount);
+            _remainingAtPayment = round2(max(0, dueAtPayment - amount));
             _paidAtPayment = amount;
             _totalDebt = max(0, _totalDebt - toDebt);
-            _installPaid = _installDue <= 0.005 || amount >= invoicePart + _installDue;
+            _installPaid = _installDue <= 0.005 || afterInvoice >= _installDue;
             _remaining = _remainingAtPayment;
             _paid = true;
             _queued = true;
@@ -421,7 +447,13 @@ class _CollectScreenState extends State<CollectScreen> {
         if (result == null) {
           setState(() {
             _paid = true;
-            _remaining = max(0, _remaining - amount);
+            // The queued payment is not on the server yet, so the invoice copy is topped up here
+            // or the receipt still prints the old paid figure. The remainder is taken off the
+            // amount due, not off the screen's own remainder, which already had it deducted.
+            if (_invoice != null) {
+              _invoice!['paid'] = round2(((_invoice!['paid'] as num?)?.toDouble() ?? 0) + amount);
+            }
+            _remaining = round2(max(0, _total - _paidAmount()));
             _queued = true;
           });
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -431,8 +463,12 @@ class _CollectScreenState extends State<CollectScreen> {
           return;
         }
         setState(() {
+          // The server returns the invoice as it now stands. Keeping the unpaid copy is what made
+          // the shared PDF print المدفوع 0.00 after a collection the server had already booked.
+          _invoice = <String, dynamic>{...?_invoice, ...result};
+          _total = (_invoice!['total'] as num).toDouble();
           _paid = true;
-          _remaining = max(0, (_invoice!['total'] as num).toDouble() - (_invoice!['paid'] as num).toDouble());
+          _remaining = round2(max(0, _total - _paidAmount()));
         });
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تسجيل الدفع بنجاح'), backgroundColor: Colors.green));
       }
@@ -808,8 +844,12 @@ class _CollectScreenState extends State<CollectScreen> {
           ],
           pw.Divider(),
           pw.SizedBox(height: 4),
-          _infoLine('هاتف الصيانة: ${_receiptPhones().$1}', font: font, ltr: true),
-          _infoLine('هاتف الجباية: ${_receiptPhones().$2}', font: font, ltr: true),
+          // Laid out like every other line on the receipt: an RTL row with the Arabic label first and the
+// digits second. These two used to be a single centred line forced to LTR, which put the label on
+// the left and the number on the right while the rest of the receipt had the label on the right -
+// so the two phone lines read as flipped against the rest.
+_labelValue('هاتف الصيانة', _receiptPhones().$1, font: font, boldFont: boldFont),
+          _labelValue('هاتف الجباية', _receiptPhones().$2, font: font, boldFont: boldFont),
           pw.SizedBox(height: 4),
           pw.Text(
             'الرجاء دفع الفاتورة قبل العاشر من كل شهر. عذرا من كل مشترك لا يبادر في تسديد الفاتورة في الوقت المحدد سيتم قطع الاشتراك دون سابق انذار',
@@ -835,8 +875,10 @@ class _CollectScreenState extends State<CollectScreen> {
 
   Future<void> _shareWhatsApp() async {
     try {
+      // The receipt says "مدفوعة" only when nothing is left owing. A part payment leaves a
+      // remainder, and printing the whole bill as paid is exactly what made a partial look settled.
       final debtOnly = !_invoiceExists && _totalDebt > 0;
-      final paid = debtOnly ? _debtPaid : _paid || _remaining <= 0.005;
+      final paid = debtOnly ? _debtPaid : _remaining <= 0.005;
       final bytes = await _buildReceiptPdf(debtOnly: debtOnly, paid: paid);
       final filename = debtOnly ? 'debt_receipt_${widget.subscriber.id}.pdf' : 'receipt_${widget.subscriber.id}.pdf';
       await Printing.sharePdf(bytes: bytes, filename: filename);
@@ -850,7 +892,7 @@ class _CollectScreenState extends State<CollectScreen> {
 
   Future<bool> _generatePdf() async {
     try {
-      final bytes = await _buildReceiptPdf(debtOnly: false, paid: _paid || _remaining <= 0.005);
+      final bytes = await _buildReceiptPdf(debtOnly: false, paid: _remaining <= 0.005);
       await Printing.layoutPdf(onLayout: (format) => bytes);
       return true;
     } catch (_) {
@@ -889,17 +931,24 @@ class _CollectScreenState extends State<CollectScreen> {
     if (printer.isConnected) {
       setState(() => _isPrinting = true);
       try {
-        final ok = _usedCombined
+        // The combined receipt is the only one that can show the old debts, so every screen that
+        // still owes arrears has to reach it - including a print made before the payment is taken
+        // or after coming back to the screen, where the payment-time figures were never set.
+        final printCombined = _usedCombined || _hasExtraDue;
+        // Before a payment the paper has to add up as the whole bill: the invoice in full, the old
+        // debts and the installation, against everything paid on the invoice so far.
+        final fullDue = round2(_total + _totalDebt + _installDue);
+        final ok = printCombined
             ? await printer.printCombinedReceipt(
                 invoice: toPrint,
                 subscriber: widget.subscriber,
                 exchangeRate: _exchangeRate,
                 debtTotal: _debtForReceipt,
                 installValue: _installForReceipt,
-                combinedDue: _combinedForReceipt,
-                paidAmount: _paidAtPayment,
-                remainingTotal: _remainingForReceipt,
-                debtLines: _debtLinesAtPayment,
+                combinedDue: _usedCombined ? _combinedDueAtPayment : fullDue,
+                paidAmount: _usedCombined ? _paidAtPayment : _paidAmount(),
+                remainingTotal: _usedCombined ? _remainingAtPayment : round2(max(0, fullDue - _paidAmount())),
+                debtLines: _usedCombined ? _debtLinesAtPayment : _debtLinesOf(_debts),
               )
             : await printer.printReceipt(toPrint, widget.subscriber, exchangeRate: _exchangeRate);
         if (!ok && mounted) {
@@ -960,23 +1009,6 @@ class _CollectScreenState extends State<CollectScreen> {
           pw.Text(':$label', style: pw.TextStyle(font: font)),
           pw.Text(value, style: pw.TextStyle(font: boldFont)),
         ],
-      ),
-    );
-  }
-
-  /// [ltr] is for lines that are mostly digits, such as the office phone numbers.
-  ///
-  /// The paragraph itself stays LTR for those lines instead of relying on Unicode isolate
-  /// characters, because the `bidi` package behind package:pdf ignores U+2066/U+2069 and
-  /// would leave stray placeholder glyphs where they appear.
-  pw.Widget _infoLine(String text, {required pw.Font font, bool ltr = false}) {
-    return pw.Padding(
-      padding: const pw.EdgeInsets.symmetric(vertical: 1),
-      child: pw.Text(
-        text,
-        style: pw.TextStyle(font: font, fontSize: 9),
-        textAlign: pw.TextAlign.center,
-        textDirection: ltr ? pw.TextDirection.ltr : null,
       ),
     );
   }
@@ -1092,15 +1124,15 @@ class _CollectScreenState extends State<CollectScreen> {
                       ),
                       const SizedBox(height: 12),
                       Card(
-                        color: _remaining > 0 ? Colors.red[50] : Colors.green[50],
+                        color: _remaining > 0.005 ? Colors.red[50] : Colors.green[50],
                         child: Padding(
                           padding: const EdgeInsets.all(12),
                           child: Row(
                             children: [
-                              Icon(_remaining > 0 ? Icons.warning : Icons.check_circle, color: _remaining > 0 ? Colors.red : Colors.green),
+                              Icon(_remaining > 0.005 ? Icons.warning : Icons.check_circle, color: _remaining > 0.005 ? Colors.red : Colors.green),
                               const SizedBox(width: 8),
                               Expanded(
-                                child: _remaining > 0
+                                child: _remaining > 0.005
                                     ? Text('سيُسجَّل مبلغ \$${_remaining.toStringAsFixed(2)} كدين على المشترك', style: const TextStyle(color: Colors.red))
                                     : const Text('الفاتورة مدفوعة بالكامل ✅', style: TextStyle(color: Colors.green)),
                               ),
@@ -1153,18 +1185,35 @@ class _CollectScreenState extends State<CollectScreen> {
                             child: Column(
                               children: [
                                 Icon(
-                                  _queued ? Icons.cloud_upload : Icons.check_circle,
-                                  color: _queued ? Colors.orange : Colors.green,
+                                  _queued
+                                      ? Icons.cloud_upload
+                                      : (_remaining <= 0.005 ? Icons.check_circle : Icons.info_outline),
+                                  color: _queued
+                                      ? Colors.orange
+                                      : (_remaining <= 0.005 ? Colors.green : Colors.orange),
                                   size: 64,
                                 ),
                                 const SizedBox(height: 8),
                                 Text(
-                                  _queued ? 'تم التسجيل محلياً' : 'تم الدفع بنجاح',
+                                  _queued
+                                      ? 'تم التسجيل محلياً'
+                                      : (_remaining <= 0.005 ? 'تم الدفع بنجاح' : 'تم الدفع جزئياً'),
                                   style: TextStyle(
                                     fontSize: 20,
-                                    color: _queued ? Colors.orange : Colors.green,
+                                    color: _queued
+                                        ? Colors.orange
+                                        : (_remaining <= 0.005 ? Colors.green : Colors.orange),
                                   ),
                                 ),
+                                if (!_queued && _remaining > 0.005)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 6),
+                                    child: Text(
+                                      'المتبقي \$${_remaining.toStringAsFixed(2)} ما زال مستحقاً على المشترك',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(color: Colors.orange, fontSize: 12),
+                                    ),
+                                  ),
                                 if (_queued)
                                   const Padding(
                                     padding: EdgeInsets.only(top: 6),

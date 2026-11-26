@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The generated statement is written into the app's own cache directory, so only that one place
+    needs to be shareable. cache-path is used rather than external-path because a file handed to
+    another app through a FileProvider uri is readable by that app until the device is rebooted,
+    and a statement of what somebody owes is exactly the sort of thing not to leave lying around in
+    a world-readable place.
+-->
+<paths>
+    <cache-path name="statements" path="statements/" />
+</paths>

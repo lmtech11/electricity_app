@@ -32,6 +32,21 @@ class ApiConfig {
   static String subscriberDebtsUrl(int id) => '$baseUrl/api/debts/subscriber/$id';
   static String settleDebtUrl(int id) => '$baseUrl/api/debts/settle/$id';
 
+  /// Everyone who owes something, with the phone number the office holds, so the collector can send
+  /// the receipt straight from the list. [zone] is only honoured for the office: a collector is
+  /// always answered with the zone on their token, whichever zone they ask for.
+  static String unpaidCustomersUrl({String? zone, String? neighborhoods, String? search}) {
+    final q = <String>[];
+    if (zone != null && zone.isNotEmpty) q.add('zone=${Uri.encodeComponent(zone)}');
+    if (neighborhoods != null && neighborhoods.isNotEmpty) {
+      q.add('neighborhood=${Uri.encodeComponent(neighborhoods)}');
+    }
+    if (search != null && search.isNotEmpty) q.add('search=${Uri.encodeComponent(search)}');
+    return q.isEmpty
+        ? '$baseUrl/api/debts/unpaid-customers'
+        : '$baseUrl/api/debts/unpaid-customers?${q.join('&')}';
+  }
+
   static String annualSubscribersUrl(String zone) => '$baseUrl/api/annual-subscribers/$zone';
   static String annualSubscriberCollectUrl(int id) => '$baseUrl/api/annual-subscribers/$id/collect';
   static String annualSubscriberHistoryUrl(int id) => '$baseUrl/api/annual-subscribers/$id/history';

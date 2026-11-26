@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import '../models/subscriber.dart';
 import '../services/api_service.dart';
+import '../services/whatsapp_share.dart';
 import '../utils/billing_period.dart';
+import '../utils/invoice_statement.dart';
 import 'collect_screen.dart';
 
 class CollectionView extends StatefulWidget {
@@ -33,6 +35,9 @@ class CollectionViewState extends State<CollectionView> {
   late int _year;
   final _searchController = TextEditingController();
   String _searchQuery = '';
+
+  /// The invoice being sent over WhatsApp, so one tap cannot open two chats.
+  int? _sendingInvoiceId;
 
   /// The حي chips above the list. Null is every neighborhood this account may collect in.
   ///
@@ -416,7 +421,11 @@ class CollectionViewState extends State<CollectionView> {
     final status = (inv['status'] ?? '').toString();
     final total = (inv['total'] as num?)?.toDouble() ?? 0;
     final paid = (inv['paid'] as num?)?.toDouble() ?? 0;
-    final remaining = total - paid;
+    // What the customer already owed before this bill. The collector chases one person, not one
+    // invoice, so the card's "المتبقي" is the whole amount he has to collect: this month's
+    // remainder plus the arrears behind it. Matches the printed receipt.
+    final oldDebt = (inv['old_debt_total'] as num?)?.toDouble() ?? 0;
+    final remaining = (total - paid) + oldDebt;
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: Padding(
@@ -429,6 +438,10 @@ class CollectionViewState extends State<CollectionView> {
           const SizedBox(height: 2),
           if ((inv['meter_number'] ?? '').toString().isNotEmpty)
             Text('عداد: ${inv['meter_number']}', style: TextStyle(fontSize: 12, color: Colors.grey[600])),
+          if (oldDebt > 0.005) ...[
+            const SizedBox(height: 2),
+            Text('دين سابق: \$${oldDebt.toStringAsFixed(2)}', style: TextStyle(fontSize: 12, color: Colors.red[700])),
+          ],
           const Divider(height: 12),
           Row(children: [
             Expanded(child: _amountCol('الإجمالي', total, Colors.black)),
@@ -436,18 +449,21 @@ class CollectionViewState extends State<CollectionView> {
             Expanded(child: _amountCol('المتبقي', remaining, remaining > 0 ? Colors.red : Colors.grey)),
           ]),
           const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: () => _openCollect(inv),
-              icon: const Icon(Icons.monetization_on, size: 18),
-              label: Text(remaining > 0 ? 'جباية / دفع' : 'عرض السند'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: remaining > 0 ? const Color(0xFF0D47A1) : Colors.green,
-                foregroundColor: Colors.white,
+          Row(children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: () => _openCollect(inv),
+                icon: const Icon(Icons.monetization_on, size: 18),
+                label: Text(remaining > 0 ? 'جباية / دفع' : 'عرض السند'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: remaining > 0 ? const Color(0xFF0D47A1) : Colors.green,
+                  foregroundColor: Colors.white,
+                ),
               ),
             ),
-          ),
+            const SizedBox(width: 8),
+            _buildWhatsAppButton(inv),
+          ]),
         ]),
       ),
     );
@@ -492,6 +508,59 @@ class CollectionViewState extends State<CollectionView> {
         ]),
       ),
     );
+  }
+
+  /// One tap: builds this invoice as a PDF and opens WhatsApp on the customer's chat with the file
+  /// and a caption already attached. The collector only presses send in WhatsApp, which no app is
+  /// allowed to do for them.
+  Widget _buildWhatsAppButton(dynamic inv) {
+    final statement = InvoiceStatement.fromInvoiceRow(Map<String, dynamic>.from(inv as Map));
+    final id = (inv['id'] as num?)?.toInt();
+    final busy = id != null && _sendingInvoiceId == id;
+    return ElevatedButton.icon(
+      onPressed: _sendingInvoiceId != null ? null : () => _sendInvoice(statement, id),
+      icon: busy
+          ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+          : const Icon(Icons.send, size: 18),
+      label: const Text('واتساب'),
+      style: ElevatedButton.styleFrom(
+        backgroundColor: statement.hasPhone ? const Color(0xFF25D366) : Colors.grey,
+        foregroundColor: Colors.white,
+      ),
+    );
+  }
+
+  Future<void> _sendInvoice(InvoiceStatement s, int? invoiceId) async {
+    if (!s.hasPhone) {
+      _snack('لا يوجد رقم هاتف لـ ${s.name}. أضف الرقم من شاشة المشترك ثم أعد الإرسال.', Colors.orange);
+      return;
+    }
+    setState(() => _sendingInvoiceId = invoiceId ?? -1);
+    try {
+      double rate = 0;
+      try {
+        rate = await ApiService.getExchangeRate();
+      } catch (_) {
+        // Offline or the rate is unavailable: send dollars only rather than not at all.
+      }
+      final bytes = await s.buildPdf(exchangeRate: rate);
+      await WhatsAppShare.send(
+        bytes: bytes,
+        fileName: s.fileName,
+        message: s.message(exchangeRate: rate),
+        phone: s.phone,
+      );
+      _snack('تم فتح واتساب لإرسال الفاتورة إلى ${s.name}', Colors.green);
+    } catch (e) {
+      _snack(e is WhatsAppShareException ? e.message : e.toString().replaceFirst('Exception: ', ''), Colors.red);
+    } finally {
+      if (mounted) setState(() => _sendingInvoiceId = null);
+    }
+  }
+
+  void _snack(String text, Color color) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text), backgroundColor: color));
   }
 
   Widget _amountCol(String label, double amount, Color color) {

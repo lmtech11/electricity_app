@@ -625,31 +625,44 @@ class PrinterService {
             line('العداد الحالي', data.newReading),
             line('العداد السابق', data.oldReading),
             line('الكيلوات المستهلكة', data.consumption),
-const Divider(thickness: 2),
-          // The office collects the current month first and then whatever the customer still owes from
-          // before, so the receipt is laid out as the total, then what it was made of, then what
-          // was handed over, then what is left. That matches the order the money is actually taken.
-          if (data.discount > 0) ...[
-            _amountBlock('المجموع', data.amountDue + data.discount, data.exchangeRate),
-            line('الخصم', '-\$${data.discount.toStringAsFixed(2)}'),
-            _amountBlock('المجموع بعد الخصم', data.amountDue, data.exchangeRate),
-          ] else if (data.combinedDue > 0.005) ...[
-            // المجموع comes first and the two parts sit under it, so the customer sees the whole
-            // bill for this visit broken into this month and the arrears, rather than one figure
-            // that looks like a single month's charge.
-            _amountBlock('المجموع', data.combinedDue, data.exchangeRate),
-            _amountBlock('فاتورة شهر ${_monthName(data.monthNum)}', data.amountDue, data.exchangeRate),
-            if (data.debtTotal > 0.005) ...[
-              _amountBlock('دين سابق', data.debtTotal, data.exchangeRate),
-              // One line per period when the server told us which months were cleared, so a customer
-              // paying several old bills can see each one. Falls back to the single figure above.
-              for (final d in data.debtLines)
-                _amountBlock('دين سابق ${_monthName(d.originalMonth)}', d.amount, data.exchangeRate),
+            const Divider(thickness: 2),
+            // The office collects the current month first and then whatever the customer still owes from
+            // before, so the receipt is laid out as the total, then what it was made of, then what
+            // was handed over, then what is left. That matches the order the money is actually taken.
+            // The discount describes the invoice, and the arrears sit beside the invoice whatever
+            // the invoice itself looks like, so a bill carrying both shows both.
+            if (data.discount > 0) ...[
+              _amountBlock('المجموع', data.amountDue + data.discount, data.exchangeRate),
+              line('الخصم', '-\$${data.discount.toStringAsFixed(2)}'),
+              _amountBlock('المجموع بعد الخصم', data.amountDue, data.exchangeRate),
             ],
-            if (data.installValue > 0.005) _amountBlock('التركيب', data.installValue, data.exchangeRate),
-          ] else
-            // A plain invoice receipt: nothing old was chased, so it keeps "المجموع" as before.
-            _amountBlock('المجموع', data.amountDue, data.exchangeRate),
+            if (data.discount <= 0 && data.combinedDue > 0.005) ...[
+              // المجموع comes first and the two parts sit under it, so the customer sees the whole
+              // bill for this visit broken into this month and the arrears, rather than one figure
+              // that looks like a single month's charge.
+              _amountBlock('المجموع', data.combinedDue, data.exchangeRate),
+              _amountBlock('فاتورة شهر ${_monthName(data.monthNum)}', data.amountDue, data.exchangeRate),
+              if (data.debtTotal > 0.005) ...[
+                _amountBlock('دين سابق', data.debtTotal, data.exchangeRate),
+                // One line per period when the server told us which months were cleared, so a customer
+                // paying several old bills can see each one. Falls back to the single figure above.
+                for (final d in data.debtLines)
+                  _amountBlock('دين سابق ${_monthName(d.originalMonth)}', d.amount, data.exchangeRate),
+              ],
+              if (data.installValue > 0.005) _amountBlock('التركيب', data.installValue, data.exchangeRate),
+            ],
+            if (data.discount <= 0 && data.combinedDue <= 0.005)
+              // A plain invoice receipt: nothing old was chased, so it keeps "المجموع" as before.
+              _amountBlock('المجموع', data.amountDue, data.exchangeRate),
+            if (data.discount > 0 && data.combinedDue > 0.005) ...[
+              if (data.debtTotal > 0.005) ...[
+                _amountBlock('دين سابق', data.debtTotal, data.exchangeRate),
+                for (final d in data.debtLines)
+                  _amountBlock('دين سابق ${_monthName(d.originalMonth)}', d.amount, data.exchangeRate),
+              ],
+              if (data.installValue > 0.005) _amountBlock('التركيب', data.installValue, data.exchangeRate),
+              _amountBlock('الإجمالي', data.combinedDue, data.exchangeRate),
+            ],
           _amountBlock('المدفوع', data.paid, data.exchangeRate),
           if (data.remaining > 0.01) _amountBlock('دين جديد', data.remaining, data.exchangeRate),
           ],

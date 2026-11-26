@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import '../config/api_config.dart';
+import '../models/unpaid_customer.dart';
 import 'auth_service.dart';
 import 'local_db.dart';
 
@@ -52,6 +53,40 @@ class ApiService {
     } catch (_) {
       return body.length > 200 ? body.substring(0, 200) : body;
     }
+  }
+
+  /// Everyone who owes something, newest bill plus arrears, with the phone number the office holds.
+  ///
+  /// Deliberately not cached on the device: the whole point of this list is who still owes, and a
+  /// stale copy would have the collector chasing someone who paid ten minutes ago. Offline, the
+  /// caller is told so and shows an explanation instead of yesterday's list.
+  static Future<UnpaidList> getUnpaidCustomers({
+    String? zone,
+    String? neighborhoods,
+    String? search,
+  }) async {
+    final url = ApiConfig.unpaidCustomersUrl(
+      zone: zone,
+      neighborhoods: neighborhoods,
+      search: search,
+    );
+    print('GET: $url');
+    final res = await authHttp.get(Uri.parse(url), headers: await _headers()).timeout(const Duration(seconds: 30));
+    if (res.statusCode == 200) {
+      final data = jsonDecode(res.body);
+      return UnpaidList(
+        customers: (data['customers'] as List<dynamic>? ?? const [])
+            .map((e) => UnpaidCustomer.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        total: (data['total'] as num?)?.toDouble() ?? 0,
+        withoutPhone: (data['without_phone'] as num?)?.toInt() ?? 0,
+        withoutInvoice: (data['without_invoice'] as num?)?.toInt() ?? 0,
+      );
+    }
+    if (res.statusCode >= 500 || res.statusCode == 0) {
+      throw NetworkException('تعذر تحميل قائمة غير المسددين. تأكد من الاتصال ثم أعد المحاولة.');
+    }
+    throw ApiException(res.statusCode, _extractError(res.body));
   }
 
   static Future<List<dynamic>> getZoneSubscribers(String zone) => _guard(() async {

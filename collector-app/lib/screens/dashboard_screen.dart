@@ -9,6 +9,7 @@ import 'reading_screen.dart';
 import 'collect_screen.dart';
 import 'collection_view.dart';
 import 'annual_subscriptions_view.dart';
+import 'unpaid_view.dart';
 import 'settings_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -30,6 +31,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _tabIndex = 0;
   final _collectionKey = GlobalKey<CollectionViewState>();
   final _annualKey = GlobalKey<AnnualSubscriptionsViewState>();
+  final _unpaidKey = GlobalKey<UnpaidViewState>();
   final _searchController = TextEditingController();
   String _searchQuery = '';
   bool? _readFilter;
@@ -201,6 +203,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _collectionKey.currentState?.load();
     } else if (i == 2) {
       _annualKey.currentState?.load();
+    } else if (i == 3) {
+      // Loaded on demand rather than with the dashboard: who owes changes all day, and a collector
+      // opening the app at the start of a round should not wait on a list they may not need.
+      _unpaidKey.currentState?.load();
     }
   }
 
@@ -237,6 +243,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         allowedHoods: _letters,
                       ),
                       AnnualSubscriptionsView(key: _annualKey, zone: _userZone, neighborhood: _userNeighborhood),
+                      // Who has not paid, with the button that sends the statement. Its own tab
+                      // rather than a corner of the collection screen, because chasing someone is a
+                      // different job from collecting from them and mixing the two lists hides the
+                      // unpaid ones behind whatever month is selected.
+                      UnpaidView(
+                        key: _unpaidKey,
+                        zone: _userZone,
+                        neighborhood: _userNeighborhood,
+                        allowedHoods: _letters,
+                      ),
                     ],
                   ),
                 ),
@@ -248,6 +264,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             NavigationDestination(icon: Icon(Icons.bolt), label: 'القراءات'),
             NavigationDestination(icon: Icon(Icons.monetization_on), label: 'الجباية'),
             NavigationDestination(icon: Icon(Icons.event_repeat), label: 'السنوية'),
+            NavigationDestination(icon: Icon(Icons.mark_email_unread_outlined), label: 'غير مسددين'),
           ],
         ),
       ),
