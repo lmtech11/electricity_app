@@ -6,6 +6,7 @@ const { scheduleCarryOver } = require('./lib/carry_over');
 
 const authRoutes = require('./routes/auth');
 const { compressJson } = require('./middleware/compress');
+const { jsonErrorHandler } = require('./middleware/errors');
 const userRoutes = require('./routes/users');
 const subscriberRoutes = require('./routes/subscribers');
 const readingRoutes = require('./routes/readings');
@@ -91,8 +92,13 @@ async function main() {
   // Ensure admin user exists
   const admin = db.get("SELECT id FROM users WHERE role = 'admin' LIMIT 1");
   if (!admin) {
-    db.insert("INSERT INTO users (name, phone, role, password) VALUES (?, ?, ?, ?)", ['مدير النظام', '03900705', 'admin', 'Faysal@2026']);
-    console.log('Admin user created: phone=03900705, password=Faysal@2026');
+    // Only on a brand-new database. The password comes from ADMIN_INITIAL_PASSWORD, or is random
+    // and printed once so the first login is possible; change it from the admin app straight away.
+    const { hashPassword, randomPassword } = require('./lib/passwords');
+    const phone = process.env.ADMIN_INITIAL_PHONE || '03900705';
+    const initial = process.env.ADMIN_INITIAL_PASSWORD || randomPassword();
+    db.insert("INSERT INTO users (name, phone, role, password) VALUES (?, ?, ?, ?)", ['مدير النظام', phone, 'admin', hashPassword(initial)]);
+    console.log(`Admin user created for phone ${phone}.` + (process.env.ADMIN_INITIAL_PASSWORD ? '' : ` Initial password: ${initial}`));
   }
 
   scheduleCarryOver(db);
@@ -151,10 +157,8 @@ async function main() {
   });
 
   // Error handler - always return JSON
-  app.use((err, req, res, next) => {
-    console.error(err);
-    res.status(500).json({ error: 'خطأ داخلي في الخادم' });
-  });
+  // Error handler - always return JSON, and never log request bodies (see middleware/errors.js).
+  app.use(jsonErrorHandler);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT}`);

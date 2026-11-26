@@ -283,6 +283,8 @@ async function initDatabase() {
   repairMeterNumbers();
   canonicalizeAmperes();
   backfillReceiptPayments();
+  repairLegacyReceiptRows();
+  hashStoredPasswords();
   // Generic idempotency ledger for offline outbox replays (payments, debt settlement, annual reads)
   try { dbModule.run(`
     CREATE TABLE IF NOT EXISTS client_operations (
@@ -667,16 +669,63 @@ function backfillReceiptPayments() {
       ).t || 0;
     } catch (e) { continue; }
     // Only top up what the ledger does not know about yet, so repeated boots never double count.
-    const missing = parseFloat(row.paid) - parseFloat(already);
-    if (missing <= 0) continue;
+    // Rounded to the cent: subtracting money held as floating point leaves residue such as
+    // 7e-15 when the two sides are really equal, and that residue was being booked as a payment.
+    const missing = Math.round((parseFloat(row.paid) - parseFloat(already)) * 100) / 100;
+    if (!(missing >= 0.01)) continue;
     try {
       dbModule.run(
         `INSERT INTO receipt_payments (invoice_id, subscriber_id, collector_id, amount, source, note, paid_at)
          VALUES (?, ?, ?, ?, 'legacy', ?, ?)`,
         [row.invoice_id, row.subscriber_id, row.collector_id, missing,
-         'ترحيل تلقائي', `${row.month}/${row.year}`]
+         'ترحيل تلقائي', legacyPaidAt(row.month, row.year)]
       );
     } catch (e) {}
+  }
+}
+
+/** The first of the bill's month as YYYY-MM-DD, the only shape the reports' strftime can read. */
+function legacyPaidAt(month, year) {
+  const m = parseInt(month, 10);
+  const y = parseInt(year, 10);
+  if (!m || !y) return null;
+  return `${y}-${String(m).padStart(2, '0')}-01`;
+}
+
+/**
+ * Cleans up after the old backfill: removes the zero-value rows it booked from floating-point
+ * residue, and rewrites the "M/YYYY" dates it stored so date-filtered reports can see the row.
+ * Runs on every boot; a no-op once the data is clean.
+ */
+function repairLegacyReceiptRows() {
+  try {
+    dbModule.run("DELETE FROM receipt_payments WHERE source = 'legacy' AND ABS(amount) < 0.005");
+  } catch (e) { return; }
+  let rows;
+  try {
+    rows = dbModule.all(
+      `SELECT id, paid_at FROM receipt_payments
+       WHERE source = 'legacy' AND paid_at IS NOT NULL
+         AND paid_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'`);
+  } catch (e) { return; }
+  for (const row of rows) {
+    const m = /^\s*(\d{1,2})\s*\/\s*(\d{4})\s*$/.exec(String(row.paid_at));
+    if (!m) continue;
+    try { dbModule.run('UPDATE receipt_payments SET paid_at = ? WHERE id = ?', [legacyPaidAt(m[1], m[2]), row.id]); } catch (e) {}
+  }
+}
+
+/**
+ * Converts any password still stored as plain text into a hash, so a copy of the database no
+ * longer gives away anyone's password. Everyone keeps the password they have now.
+ */
+function hashStoredPasswords() {
+  const { hashPassword, isHashed } = require('./lib/passwords');
+  let users;
+  try { users = dbModule.all('SELECT id, password FROM users'); } catch (e) { return; }
+  for (const u of users) {
+    if (u.password == null || isHashed(u.password)) continue;
+    try { dbModule.run('UPDATE users SET password = ? WHERE id = ?', [hashPassword(u.password), u.id]); } catch (e) {}
   }
 }
 
@@ -729,4 +778,4 @@ function normalizeStoredDates() {
   } catch (e) { /* table may not exist yet on a brand new database */ }
 }
 
-module.exports = { getDb, initDatabase, canonicalizePricingAmperes };
+module.exports = { getDb, initDatabase, canonicalizePricingAmperes, hashStoredPasswords, repairLegacyReceiptRows };

@@ -2,6 +2,7 @@ const express = require('express');
 const { getDb } = require('../database');
 const { auth, adminOnly } = require('../middleware/auth');
 const { getOfficeId } = require('../lib/collections');
+const { hashPassword } = require('../lib/passwords');
 const { collectionMonthRange } = require('../utils/period');
 
 const router = express.Router();
@@ -261,13 +262,13 @@ router.get('/collectors/:id/receipts', auth, (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
-router.get('/users', auth, (req, res) => {
+router.get('/users', auth, adminOnly, (req, res) => {
   try {
     res.json(getDb().all('SELECT id, name, phone, role, zone FROM users'));
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
-router.post('/users', auth, (req, res) => {
+router.post('/users', auth, adminOnly, (req, res) => {
   try {
     const db = getDb();
     const { name, phone, password, role, zone, neighborhood } = req.body;
@@ -277,7 +278,7 @@ router.post('/users', auth, (req, res) => {
       const z = db.get('SELECT id FROM zones WHERE name = ?', [zone]);
       if (z) zoneId = z.id;
     }
-    const id = db.insert('INSERT INTO users (name, phone, password, role, zone, zone_id, neighborhood) VALUES (?, ?, ?, ?, ?, ?, ?)', [name, phone, password, role, zone || null, zoneId, neighborhood || '']);
+    const id = db.insert('INSERT INTO users (name, phone, password, role, zone, zone_id, neighborhood) VALUES (?, ?, ?, ?, ?, ?, ?)', [name, phone, hashPassword(password), role, zone || null, zoneId, neighborhood || '']);
     res.json({ id, name, phone, role, zone });
   } catch (e) {
     if (e.message && e.message.includes('UNIQUE')) return res.status(400).json({ error: 'رقم الهاتف موجود مسبقاً' });
@@ -285,7 +286,7 @@ router.post('/users', auth, (req, res) => {
   }
 });
 
-router.put('/users/:id', auth, (req, res) => {
+router.put('/users/:id', auth, adminOnly, (req, res) => {
   try {
     const db = getDb();
     const { id } = req.params;
@@ -296,7 +297,7 @@ router.put('/users/:id', auth, (req, res) => {
       if (z) zoneId = z.id;
     }
     if (password) {
-      db.run('UPDATE users SET name = ?, phone = ?, password = ?, role = ?, zone = ?, zone_id = ?, neighborhood = ? WHERE id = ?', [name, phone, password, role, zone || null, zoneId, neighborhood || '', id]);
+      db.run('UPDATE users SET name = ?, phone = ?, password = ?, role = ?, zone = ?, zone_id = ?, neighborhood = ? WHERE id = ?', [name, phone, hashPassword(password), role, zone || null, zoneId, neighborhood || '', id]);
     } else {
       db.run('UPDATE users SET name = ?, phone = ?, role = ?, zone = ?, zone_id = ?, neighborhood = ? WHERE id = ?', [name, phone, role, zone || null, zoneId, neighborhood || '', id]);
     }
@@ -307,7 +308,7 @@ router.put('/users/:id', auth, (req, res) => {
   }
 });
 
-router.delete('/users/:id', auth, (req, res) => {
+router.delete('/users/:id', auth, adminOnly, (req, res) => {
   try {
     const db = getDb();
     const id = req.params.id;

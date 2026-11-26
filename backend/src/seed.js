@@ -1,4 +1,5 @@
 const { initDatabase, getDb } = require('./database');
+const { hashPassword } = require('./lib/passwords');
 
 async function seed() {
   await initDatabase();
@@ -49,11 +50,11 @@ async function seed() {
     }
   }
 
-  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['أحمد المدير', '03900705', 'admin', 'Faysal@2026', null, null]);
-  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['خالد الجابي', '03000002', 'collector', 'col123', 'الباروك', zoneBarouk]);
-  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['محمود الجابي', '03000003', 'collector', 'col123', 'الباروك', zoneBarouk]);
-  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['سامر القابض', '03000004', 'collector', 'col123', 'بيصور', zoneBaissour]);
-  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['رامي المحصل', '03000005', 'collector', 'col123', 'بيصور', zoneBaissour]);
+  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['أحمد المدير', '03900705', 'admin', hashPassword(process.env.SEED_ADMIN_PASSWORD || 'change-me-now'), null, null]);
+  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['خالد الجابي', '03000002', 'collector', hashPassword('col123'), 'الباروك', zoneBarouk]);
+  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['محمود الجابي', '03000003', 'collector', hashPassword('col123'), 'الباروك', zoneBarouk]);
+  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['سامر القابض', '03000004', 'collector', hashPassword('col123'), 'بيصور', zoneBaissour]);
+  db.insert('INSERT INTO users (name, phone, role, password, zone, zone_id) VALUES (?, ?, ?, ?, ?, ?)', ['رامي المحصل', '03000005', 'collector', hashPassword('col123'), 'بيصور', zoneBaissour]);
 
   db.insert('INSERT INTO subscribers (name, address, zone, zone_id, ampere, monthly_rate) VALUES (?, ?, ?, ?, ?, ?)', ['علي حسن', 'شارع الباروك الرئيسي', 'الباروك', zoneBarouk, 10, 25]);
   db.insert('INSERT INTO subscribers (name, address, zone, zone_id, ampere, monthly_rate) VALUES (?, ?, ?, ?, ?, ?)', ['محمد خليل', 'شارع الباروك الجديد', 'الباروك', zoneBarouk, 5, 20]);
@@ -97,7 +98,7 @@ async function seed() {
   });
 
   console.log('Seed complete!');
-  console.log('Admin: 03900705 / Faysal@2026');
+  console.log('Admin: 03900705 / ' + (process.env.SEED_ADMIN_PASSWORD ? '(SEED_ADMIN_PASSWORD)' : 'change-me-now'));
   console.log('Collectors: 03000002, 03000003 (الباروك), 03000004, 03000005 (بيصور) / col123');
   process.exit(0);
 }

@@ -121,3 +121,10 @@ Thumbs.db
 .DS_Store
 .AppleDouble
 .LSOverride
+
+# Login signing key, created on the server
+backend/.jwt_secret
+.jwt_secret
+
+# One-off data repair scripts (aimed at specific customers)
+backend/tools/

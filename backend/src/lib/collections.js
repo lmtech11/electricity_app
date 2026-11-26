@@ -31,7 +31,7 @@ function getOfficeId(db) {
 
   // The office is a bookkeeping account, not a person. Give it an unusable random password so it
   // can never be logged into (the login route also rejects is_office accounts).
-  const unusable = crypto.randomBytes(24).toString('hex');
+  const unusable = require('./passwords').hashPassword(crypto.randomBytes(24).toString('hex'));
   let id;
   try {
     id = db.insert(
