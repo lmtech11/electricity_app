@@ -209,7 +209,7 @@ class _ZoneSummaryState extends State<ZoneSummary> {
           Text(_filterMonth != null ? 'ملخص ${_arabicMonths[_filterMonth!]} $_filterYear' : 'ملخص $_filterYear',
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
           const Divider(),
-          _row('💰 إجمالي التحصيل:', '\$${_toDouble(cm?['invoice_income']).toStringAsFixed(2)}'),
+          _row('💰 إجمالي التحصيل:', '\$${(_toDouble(cm?['invoice_income']) + _toDouble(cm?['debt_settlement_income'])).toStringAsFixed(2)}'),
           _row('💸 إجمالي المصاريف:', '\$${_toDouble(cm?['total_expenses']).toStringAsFixed(2)}'),
           _row('📅 اشتراكات سنوية:', '\$${_toDouble(cm?['annual_sub_income']).toStringAsFixed(2)}'),
           _row('⚠️ الديون المفتوحة:', '\$${_openDebts.toStringAsFixed(2)}'),

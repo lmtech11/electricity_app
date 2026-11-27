@@ -15,6 +15,9 @@ void main() {
   final printer = File('../collector-app/lib/services/printer_service.dart').readAsStringSync();
   final serverInvoices = File('../backend/src/routes/invoices.js').readAsStringSync();
   final invoicesScreen = File('lib/screens/invoices_screen.dart').readAsStringSync();
+  final zoneInvoicesScreen = File('lib/screens/zone_invoices.dart').readAsStringSync();
+  final adminApi = File('lib/services/api_service.dart').readAsStringSync();
+  final collectorCard = File('../collector-app/lib/screens/collection_view.dart').readAsStringSync();
 
   group('the server records what each part of a combined payment paid for', () {
     test('the receipt row keeps the total alongside the two parts', () {
@@ -48,7 +51,27 @@ void main() {
       // Without this link the server had no way to tell "the rest of this invoice" from
       // "an unrelated old bill that happens to be from the same month", and marked the second one
       // settled while collecting only the first.
-      expect(serverPayments, contains('invoice_id IS NULL OR invoice_id = ?'));
+      expect(serverPayments, contains('invoice_id = ? AND settled = 0'));
+    });
+
+    test('an unrelated old debt is never adopted by its month alone', () {
+      // This clause used to match any open debt of the same period and then overwrite its amount
+      // with this bill's remainder, which destroyed money the customer still owed: paying 20 of a
+      // 50 bill turned an unrelated 80 debt into 30. A debt is now adopted only when it is already
+      // linked to this very invoice.
+      expect(serverPayments, isNot(contains('invoice_id IS NULL OR invoice_id = ?')),
+          reason: 'payment is still matching debts by period, which overwrites unrelated old debts');
+
+      expect(serverPayments, contains('AND invoice_id = ? AND settled = 0'),
+          reason: 'the remainder must be tracked against the bill that raised it');
+    });
+
+    test('a leftover row is adopted only when it holds exactly what the bill owed', () {
+      // The one safe case for adopting an old unlinked row: a bill written before debt rows carried
+      // their invoice leaves its remainder behind holding precisely that figure. Anything else in the
+      // same period belongs to somebody else's account and must be left alone.
+      expect(serverPayments, contains('round(amount, 2) = round(?, 2)'),
+          reason: 'adoption must be limited to a row of the exact amount the bill owed');
     });
 
     test('a paid invoice only settles the debt it raised', () {
@@ -109,6 +132,46 @@ void main() {
     test('the figure leaves out the bill own remainder', () {
       // Otherwise a part-paid bill shows its remaining twice: once as المتبقي, once as old debt.
       expect(serverInvoices, contains('invoice_id IS NULL'));
+    });
+
+    test('المتبقي on the card is the bill remainder plus the old debt', () {
+      // A client with 6 left on the month and 260 of arrears owes 266, not 6.
+      expect(invoicesScreen, contains('(total - paid) + oldDebt'),
+          reason: 'the admin card still shows the invoice remainder alone');
+      expect(zoneInvoicesScreen, contains('invoiceRemaining + oldDebt'),
+          reason: 'the zone card still shows the invoice remainder alone');
+      expect(collectorCard, contains('(total - paid) + oldDebt'),
+          reason: 'the collector card still chases the invoice without the arrears');
+    });
+
+    test('closing an invoice only takes the bill, not the old debt on the same card', () {
+      // The card adds the arrears for display, but إغلاق settles this bill; passing the combined
+      // figure to the close dialog would record the old debt as paid.
+      expect(zoneInvoicesScreen, contains('remaining: invoiceRemaining'),
+          reason: 'the close dialog was handed the combined card total');
+    });
+  });
+
+  group('the فواتير filter follows who collected, not who read the meter', () {
+    test('the page filters on receipts', () {
+      expect(adminApi, contains('collected_by'),
+          reason: 'the admin app never asks the server to filter on the collector receipts');
+      expect(serverInvoices, contains('rp.collector_id = ?'),
+          reason: 'the server has no collected_by filter');
+      // collector_id remains the reader filter; the two must stay separate.
+      expect(serverInvoices, contains('r.collector_id = ?'));
+    });
+
+    test('the page shows the collected count for the selected collector', () {
+      expect(serverInvoices, contains('summary.collected'));
+      expect(invoicesScreen, contains("_summaryCard('جباها"),
+          reason: 'the admin page does not show how much this collector took');
+    });
+
+    test('the card names the collector and the reader apart', () {
+      expect(serverInvoices, contains('collected_by_name'));
+      expect(invoicesScreen, contains("_infoRow('قارئ العداد'"),
+          reason: 'a card where one read and another collected shows only one name');
     });
   });
 }

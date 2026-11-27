@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import '../services/api_service.dart';
 import '../widgets/month_year_filter.dart';
+import '../widgets/settlement_history.dart';
 
 class CollectorsScreen extends StatefulWidget {
   const CollectorsScreen({super.key});
@@ -105,6 +106,17 @@ class _CollectorsScreenState extends State<CollectorsScreen> {
                 onPressed: balance > 0 ? () => _showReceiveDialog(c, settle: true) : null,
                 icon: const Icon(Icons.done_all, size: 16),
                 label: const Text('تسوية'),
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+              ),
+              TextButton.icon(
+                onPressed: () => SettlementHistory.show(
+                  context,
+                  collectorId: c['id'] as int,
+                  collectorName: (c['name'] ?? '').toString(),
+                  onChanged: _load,
+                ),
+                icon: const Icon(Icons.history, size: 16),
+                label: const Text('التسويات'),
                 style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
               ),
             ]),
@@ -235,11 +247,11 @@ class _CollectorsScreenState extends State<CollectorsScreen> {
                   }
                   setDialogState(() => saving = true);
                   try {
-                    await ApiService.receiveFromCollector(c['id'] as int, amount, note: noteCtl.text);
+                    final settlementId = await ApiService.receiveFromCollector(c['id'] as int, amount, note: noteCtl.text);
                     if (!ctx.mounted) return;
                     Navigator.pop(ctx);
                     _load();
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تم تسجيل الاستلام: \$${amount.toStringAsFixed(2)}'), backgroundColor: Colors.green));
+                    _showSettleSnack(amount, settlementId, c, settle);
                   } catch (e) {
                     setDialogState(() => saving = false);
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
@@ -252,6 +264,46 @@ class _CollectorsScreenState extends State<CollectorsScreen> {
         ),
       ),
     );
+  }
+
+  /// Confirms a تسوية and, for a few seconds, leaves a تراجع wired straight to the row that was
+  /// just written. The mistake this is built for is the double tap: two identical rows a second
+  /// apart, found while the receipt is still in front of the admin.
+  void _showSettleSnack(double amount, int? settlementId, Map<String, dynamic> c, bool settle) {
+    final name = (c['name'] ?? '').toString();
+    final headline = settle
+        ? 'تمت تسوية \$${amount.toStringAsFixed(2)} لـ $name'
+        : 'تم تسجيل الاستلام: \$${amount.toStringAsFixed(2)}';
+    if (settlementId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(headline), backgroundColor: Colors.green));
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      duration: const Duration(seconds: 6),
+      content: Text(headline),
+      backgroundColor: Colors.green,
+      action: SnackBarAction(
+        label: 'تراجع',
+        textColor: Colors.white,
+        onPressed: () async {
+          try {
+            await ApiService.undoCollectorSettlement(c['id'] as int, settlementId);
+            _load();
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('تم استرجاع \$${amount.toStringAsFixed(2)} إلى رصيد $name'),
+              backgroundColor: Colors.orange.shade800,
+            ));
+          } catch (e) {
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(e.toString().replaceFirst('Exception: ', '')),
+              backgroundColor: Colors.red,
+            ));
+          }
+        },
+      ),
+    ));
   }
 
   Widget _statusIcon(String? status) {

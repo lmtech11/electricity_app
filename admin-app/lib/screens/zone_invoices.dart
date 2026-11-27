@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:printing/printing.dart';
 import '../services/api_service.dart';
+import '../services/printer_service.dart';
 import '../services/receipt_pdf.dart';
+import '../services/whatsapp_send.dart';
 import '../utils/invoice_search.dart';
 import '../utils/special_invoice_counters.dart';
 import '../widgets/month_year_filter.dart';
@@ -107,71 +109,169 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     int selectedMonth = DateTime.now().month;
     int selectedYear = DateTime.now().year;
     bool generating = false;
+    bool loadedMissing = false;
+    bool loadingMissing = false;
+    List<dynamic> missing = [];
+    Map<String, dynamic>? selectedClient;
+    final searchCtl = TextEditingController();
+
+    // Every reading in this zone still waiting for a bill, whichever month it belongs to, so a
+    // client read late in any month can be found by name or meter number instead of guessing the
+    // month first. Each row carries its own month and year, which the generate step uses.
+    Future<void> loadMissing(StateSetter setDialogState) async {
+      setDialogState(() => loadingMissing = true);
+      try {
+        final rows = await ApiService.getMissingInvoices(_arabicZone);
+        if (!mounted) return;
+        setDialogState(() { missing = rows; loadingMissing = false; loadedMissing = true; });
+      } catch (_) {
+        if (!mounted) return;
+        setDialogState(() { missing = []; loadingMissing = false; loadedMissing = true; });
+      }
+    }
+
+    List<dynamic> filteredMissing() {
+      final q = searchCtl.text.trim().toLowerCase();
+      if (q.isEmpty) return missing;
+      return missing.where((m) {
+        final name = (m['subscriber_name'] ?? '').toString().toLowerCase();
+        final meter = (m['meter_number'] ?? '').toString().toLowerCase();
+        return name.contains(q) || meter.contains(q);
+      }).toList();
+    }
+
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => Directionality(
-          textDirection: TextDirection.rtl,
-          child: AlertDialog(
-            title: const Row(children: [
-              Icon(Icons.auto_awesome, color: Color(0xFF0D47A1)),
-              SizedBox(width: 8),
-              Text('توليد الفواتير'),
-            ]),
-            content: Column(mainAxisSize: MainAxisSize.min, children: [
-              const Text('اختر الشهر والسنة لتوليد الفواتير للمشتركين الذين لم تصدر لهم فواتير بعد'),
-              const SizedBox(height: 16),
-              Row(children: [
-                Expanded(child: DropdownButtonFormField<int>(
-                  initialValue: selectedMonth,
-                  decoration: const InputDecoration(labelText: 'الشهر', border: OutlineInputBorder(), isDense: true),
-                  items: List.generate(12, (i) => DropdownMenuItem(value: i + 1, child: Text(_arabicMonth(i + 1)))),
-                  onChanged: (v) => setDialogState(() => selectedMonth = v ?? selectedMonth),
-                )),
-                const SizedBox(width: 12),
-                Expanded(child: DropdownButtonFormField<int>(
-                  initialValue: selectedYear,
-                  decoration: const InputDecoration(labelText: 'السنة', border: OutlineInputBorder(), isDense: true),
-                  items: List.generate(5, (i) => DropdownMenuItem(value: selectedYear - 2 + i, child: Text('${selectedYear - 2 + i}'))),
-                  onChanged: (v) => setDialogState(() => selectedYear = v ?? selectedYear),
-                )),
+        builder: (ctx, setDialogState) {
+          if (!loadedMissing) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (ctx.mounted && !loadedMissing) loadMissing(setDialogState);
+            });
+          }
+          final filtered = filteredMissing();
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              title: const Row(children: [
+                Icon(Icons.auto_awesome, color: Color(0xFF0D47A1)),
+                SizedBox(width: 8),
+                Text('توليد الفواتير'),
               ]),
-              const SizedBox(height: 16),
-              if (generating) const Column(children: [CircularProgressIndicator(), SizedBox(height: 8), Text('جاري التوليد...')]),
-              if (!generating)
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    onPressed: () async {
-                      setDialogState(() => generating = true);
-                      try {
-                        final resp = await ApiService.generateBatchInvoices(_arabicZone, selectedMonth, selectedYear);
-                        if (!ctx.mounted) return;
-                        Navigator.pop(ctx);
-                        _load();
-                        final imported = resp['imported'] ?? 0;
-                        final total = (resp['total'] as num?)?.toDouble() ?? 0;
-                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                          content: Text('تم إنشاء $imported فاتورة بقيمة \$${total.toStringAsFixed(2)}'),
-                          backgroundColor: Colors.green,
-                        ));
-                      } catch (e) {
-                        setDialogState(() => generating = false);
-                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                          content: Text('خطأ: $e'),
-                          backgroundColor: Colors.red,
-                        ));
-                      }
-                    },
-                    icon: const Icon(Icons.auto_awesome),
-                    label: const Text('توليد'),
-                    style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 12)),
-                  ),
+              content: SizedBox(
+                width: 460,
+                child: SingleChildScrollView(
+                  child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    const Text('لتوليد فواتير كل المنطقة اختر الشهر والسنة. أما مشترك أُدخل عداده متأخراً فابحث عنه بالاسم أو رقم العداد واختره لتوليد فاتورته وحده.'),
+                    const SizedBox(height: 16),
+                    Row(children: [
+                      Expanded(child: DropdownButtonFormField<int>(
+                        initialValue: selectedMonth,
+                        decoration: const InputDecoration(labelText: 'الشهر', border: OutlineInputBorder(), isDense: true),
+                        items: List.generate(12, (i) => DropdownMenuItem(value: i + 1, child: Text(_arabicMonth(i + 1)))),
+                        onChanged: selectedClient != null ? null : (v) => setDialogState(() => selectedMonth = v ?? selectedMonth),
+                      )),
+                      const SizedBox(width: 12),
+                      Expanded(child: DropdownButtonFormField<int>(
+                        initialValue: selectedYear,
+                        decoration: const InputDecoration(labelText: 'السنة', border: OutlineInputBorder(), isDense: true),
+                        items: List.generate(5, (i) => DropdownMenuItem(value: selectedYear - 2 + i, child: Text('${selectedYear - 2 + i}'))),
+                        onChanged: selectedClient != null ? null : (v) => setDialogState(() => selectedYear = v ?? selectedYear),
+                      )),
+                    ]),
+                    const SizedBox(height: 16),
+                    const Text('مشترك محدد (اختياري)', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 8),
+                    if (selectedClient != null)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(color: const Color(0xFFE8F0FE), borderRadius: BorderRadius.circular(8)),
+                        child: Row(children: [
+                          const Icon(Icons.person, color: Color(0xFF0D47A1)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '${selectedClient!['subscriber_name']} - ${selectedClient!['meter_number'] ?? ''}  (${_arabicMonth(_toInt(selectedClient!['month']))} ${selectedClient!['year']})',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          IconButton(icon: const Icon(Icons.close), tooltip: 'إلغاء الاختيار', onPressed: () => setDialogState(() => selectedClient = null)),
+                        ]),
+                      )
+                    else ...[
+                      TextField(
+                        controller: searchCtl,
+                        decoration: const InputDecoration(labelText: 'بحث باسم المشترك أو رقم العداد', prefixIcon: Icon(Icons.search), border: OutlineInputBorder(), isDense: true),
+                        onChanged: (_) => setDialogState(() {}),
+                      ),
+                      const SizedBox(height: 8),
+                      if (loadingMissing)
+                        const Padding(padding: EdgeInsets.symmetric(vertical: 24), child: Center(child: CircularProgressIndicator()))
+                      else if (missing.isEmpty)
+                        const Padding(padding: EdgeInsets.symmetric(vertical: 20), child: Text('لا يوجد أي مشترك بحاجة لفاتورة', textAlign: TextAlign.center, style: TextStyle(color: Colors.grey)))
+                      else
+                        Container(
+                          height: 200,
+                          decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade300), borderRadius: BorderRadius.circular(8)),
+                          child: filtered.isEmpty
+                              ? const Center(child: Text('لا نتائج مطابقة', style: TextStyle(color: Colors.grey)))
+                              : ListView.builder(
+                                  itemCount: filtered.length,
+                                  itemBuilder: (_, i) {
+                                    final m = filtered[i];
+                                    return ListTile(
+                                      dense: true,
+                                      title: Text(m['subscriber_name']?.toString() ?? ''),
+                                      subtitle: Text('عداد ${m['meter_number'] ?? '-'} — ${_arabicMonth(_toInt(m['month']))} ${m['year']}'),
+                                      onTap: () => setDialogState(() => selectedClient = Map<String, dynamic>.from(m as Map)),
+                                    );
+                                  },
+                                ),
+                        ),
+                    ],
+                    const SizedBox(height: 16),
+                    if (generating) const Column(children: [CircularProgressIndicator(), SizedBox(height: 8), Text('جاري التوليد...')]),
+                    if (!generating)
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton.icon(
+                          onPressed: () async {
+                            setDialogState(() => generating = true);
+                            try {
+                              final subId = selectedClient != null ? _toInt(selectedClient!['subscriber_id']) : null;
+                              final month = selectedClient != null ? _toInt(selectedClient!['month']) : selectedMonth;
+                              final year = selectedClient != null ? _toInt(selectedClient!['year']) : selectedYear;
+                              final resp = await ApiService.generateBatchInvoices(
+                                _arabicZone, month, year, subscriberId: subId);
+                              if (!ctx.mounted) return;
+                              Navigator.pop(ctx);
+                              _load();
+                              final created = resp['created'] ?? 0;
+                              final total = (resp['total_amount'] as num?)?.toDouble() ?? 0;
+                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                                content: Text('تم إنشاء $created فاتورة بقيمة \$${total.toStringAsFixed(2)}'),
+                                backgroundColor: Colors.green,
+                              ));
+                            } catch (e) {
+                              setDialogState(() => generating = false);
+                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                                content: Text('خطأ: $e'),
+                                backgroundColor: Colors.red,
+                              ));
+                            }
+                          },
+                          icon: const Icon(Icons.auto_awesome),
+                          label: const Text('توليد'),
+                          style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 12)),
+                        ),
+                      ),
+                  ]),
                 ),
-            ]),
-          ),
-        ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -248,6 +348,120 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     );
   }
 
+  /// Removes a whole month that was billed by mistake. The server is asked what would go before
+  /// anything happens, so the admin agrees to real figures, and any invoice holding money is named
+  /// instead of offering a button the server would refuse.
+  Future<void> _showWipeMonthDialog() async {
+    int selectedMonth = _filterMonth ?? DateTime.now().month;
+    int selectedYear = _filterYear;
+    Map<String, dynamic>? preview;
+    bool busy = false;
+    String? error;
+
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final blocked = (preview?['blocked'] as List<dynamic>?) ?? const [];
+          final count = _toInt(preview?['invoices']);
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              title: const Text('حذف فواتير شهر كامل', style: TextStyle(fontSize: 16)),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      Expanded(child: DropdownButtonFormField<int>(
+                        initialValue: selectedMonth,
+                        decoration: const InputDecoration(labelText: 'الشهر', border: OutlineInputBorder(), isDense: true),
+                        items: List.generate(12, (i) => DropdownMenuItem(value: i + 1, child: Text(_arabicMonth(i + 1)))),
+                        onChanged: (v) => setDialogState(() { selectedMonth = v ?? selectedMonth; preview = null; }),
+                      )),
+                      const SizedBox(width: 12),
+                      Expanded(child: DropdownButtonFormField<int>(
+                        initialValue: selectedYear,
+                        decoration: const InputDecoration(labelText: 'السنة', border: OutlineInputBorder(), isDense: true),
+                        items: List.generate(5, (i) => DropdownMenuItem(value: lebanonNow.year - 2 + i, child: Text('${lebanonNow.year - 2 + i}'))),
+                        onChanged: (v) => setDialogState(() { selectedYear = v ?? selectedYear; preview = null; }),
+                      )),
+                    ]),
+                    const SizedBox(height: 12),
+                    if (busy) const Center(child: CircularProgressIndicator()),
+                    if (error != null) Text(error!, style: const TextStyle(color: Colors.red, fontSize: 12)),
+                    if (preview != null && !busy) ...[
+                      if (count == 0)
+                        const Text('لا توجد فواتير لهذا الشهر.')
+                      else
+                        Text('$count فاتورة بقيمة \$${_toDouble(preview!['total']).toStringAsFixed(2)}، '
+                            'و${_toInt(preview!['debts_removed'])} دين ناتج عنها.'),
+                      if (blocked.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        const Text('لا يمكن الحذف، هذه الفواتير عليها مبالغ مسددة. أرجعها غير مدفوعة أولاً:',
+                            style: TextStyle(color: Colors.red, fontSize: 12)),
+                        const SizedBox(height: 4),
+                        ...blocked.map((b) => Text(
+                            '• رقم ${b['invoice_number'] ?? ''} - ${b['subscriber_name'] ?? ''} - \$${_toDouble(b['paid']).toStringAsFixed(2)}'
+                            '${b['retired'] == true ? ' (فاتورة مستبدلة)' : ''}',
+                            style: const TextStyle(fontSize: 12))),
+                      ] else if (count > 0) ...[
+                        const SizedBox(height: 8),
+                        const Text('تبقى القراءات والخصومات، ويمكن توليد فواتير هذا الشهر من جديد.',
+                            style: TextStyle(fontSize: 12, color: Colors.black54)),
+                        const SizedBox(height: 4),
+                        const Text('لا يمكن التراجع عن هذه العملية.', style: TextStyle(color: Colors.red, fontSize: 12)),
+                      ],
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(onPressed: busy ? null : () => Navigator.pop(ctx), child: const Text('إلغاء')),
+                if (preview == null)
+                  ElevatedButton(
+                    onPressed: busy ? null : () async {
+                      setDialogState(() { busy = true; error = null; });
+                      try {
+                        final res = await ApiService.wipeInvoicesPeriod(_arabicZone, selectedMonth, selectedYear, dryRun: true);
+                        setDialogState(() { preview = res; busy = false; });
+                      } catch (e) {
+                        setDialogState(() { error = e.toString().replaceFirst('Exception: ', ''); busy = false; });
+                      }
+                    },
+                    child: const Text('متابعة'),
+                  )
+                else if (count > 0 && blocked.isEmpty)
+                  ElevatedButton(
+                    onPressed: busy ? null : () async {
+                      setDialogState(() { busy = true; error = null; });
+                      try {
+                        final res = await ApiService.wipeInvoicesPeriod(_arabicZone, selectedMonth, selectedYear);
+                        if (!ctx.mounted) return;
+                        Navigator.pop(ctx);
+                        _load();
+                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                          content: Text('تم حذف ${res['invoices']} فاتورة'),
+                          backgroundColor: Colors.green,
+                        ));
+                      } catch (e) {
+                        // The month changed since the preview, most likely a collection came in.
+                        setDialogState(() { error = e.toString().replaceFirst('Exception: ', ''); preview = null; busy = false; });
+                      }
+                    },
+                    style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+                    child: const Text('حذف نهائي'),
+                  ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _loadCollectors() async {
     try {
       final c = await ApiService.getCollectors(zone: _arabicZone);
@@ -268,7 +482,7 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
         status: _statusFilter,
         month: _filterMonth?.toString(),
         year: _filterYear.toString(),
-        collectorId: _selectedCollectorId?.toString(),
+        collectedBy: _selectedCollectorId?.toString(),
         neighborhood: _selectedNeighborhood,
       );
       if (mounted) setState(() {
@@ -300,13 +514,20 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                 ]),
               )
             : RefreshIndicator(
+                // Header and list in one scroll view. As a fixed block above an Expanded list, the
+                // header is taller than a phone screen, which left the list with almost no height
+                // and pushed the invoices to the bottom of the page.
                 onRefresh: _load,
-                child: Column(children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-                    child: _buildMainTabs(),
-                  ),
-                  Padding(
+                child: CustomScrollView(
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+                        child: _buildMainTabs(),
+                      ),
+                    ),
+                    SliverToBoxAdapter(
+                      child: Padding(
                     padding: const EdgeInsets.all(12),
                     child: Column(children: [
                       if (!_showSpecial)
@@ -332,6 +553,13 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                             padding: const EdgeInsets.symmetric(vertical: 10),
                           ),
                         )),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          onPressed: _showWipeMonthDialog,
+                          icon: const Icon(Icons.delete_sweep_outlined),
+                          color: Colors.red,
+                          tooltip: 'حذف فواتير شهر كامل',
+                        ),
                         ])),
                       if (_showSpecial) ...[
                         SizedBox(width: double.infinity, child: ElevatedButton.icon(
@@ -360,8 +588,26 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                       ],
                     ]),
                   ),
-                  Expanded(child: _showSpecial ? _buildSpecialList() : _buildInvoiceList()),
-                ]),
+                    ),
+                    if (_showSpecial)
+                      ..._buildSpecialSlivers()
+                    else if (_invoices.isEmpty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Center(child: Text('لا توجد فواتير', style: TextStyle(color: Colors.grey))),
+                      )
+                    else if (_visibleInvoices.isEmpty)
+                      SliverFillRemaining(hasScrollBody: false, child: _noResults())
+                    else
+                      SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                        sliver: SliverList.builder(
+                          itemCount: _visibleInvoices.length,
+                          itemBuilder: (ctx, i) => _buildInvoiceCard(_visibleInvoices[i]),
+                        ),
+                      ),
+                  ],
+                ),
               ),
       ),
     );
@@ -658,24 +904,14 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
     );
   }
 
-  Widget _buildInvoiceList() {
-    if (_invoices.isEmpty) {
-      return const Center(child: Text('لا توجد فواتير', style: TextStyle(color: Colors.grey)));
-    }
-    final rows = _visibleInvoices;
-    if (rows.isEmpty) return _noResults();
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-      itemCount: rows.length,
-      itemBuilder: (ctx, i) => _buildInvoiceCard(rows[i]),
-    );
-  }
-
   Widget _buildInvoiceCard(dynamic inv) {
     final status = (inv['status'] ?? '').toString();
     final total = (inv['total'] as num?)?.toDouble() ?? 0;
     final paid = (inv['paid'] as num?)?.toDouble() ?? 0;
-    final remaining = total - paid;
+    final oldDebt = _toDouble(inv['old_debt_total']);
+    final invoiceRemaining = total - paid;
+    // The card owes the whole account: this month's remainder plus what came before.
+    final remaining = invoiceRemaining + oldDebt;
     final discountAmount = _toDouble(inv['discount_amount']);
     final isPaid = paid > 0 || status == 'paid';
     return Card(
@@ -715,9 +951,22 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
             _statusBadge(status),
           ]),
           const SizedBox(height: 6),
-          _infoRow('الجابي', inv['collector_name'] ?? ''),
+          // الجابي is whoever took the money; the meter reader is shown separately and only when
+          // it is a different person, so the card does not imply the reader collected it.
+          _infoRow('الجابي', inv['collected_by_name'] ?? inv['collector_name'] ?? ''),
+          if ((inv['collected_by_name'] ?? '') != (inv['collector_name'] ?? '') && (inv['collector_name'] ?? '') != '') ...[
+            const SizedBox(height: 2),
+            _infoRow('قارئ العداد', inv['collector_name'] ?? ''),
+          ],
           const SizedBox(height: 2),
           _infoRow('الشهر', '${_arabicMonth(inv['month'])} ${inv['year']}'),
+          // The bill reads as settled once its remainder moves, so the card says where the money went.
+          if (_toDouble(inv['carried_amount']) > 0)
+            _infoRow('مرحّل إلى الديون', '\$${_toDouble(inv['carried_amount']).toStringAsFixed(2)}'),
+          if (oldDebt > 0.005) ...[
+            const SizedBox(height: 2),
+            _infoRow('دين سابق', '\$${oldDebt.toStringAsFixed(2)}', valueColor: Colors.red),
+          ],
           if (discountAmount > 0) ...[
             const SizedBox(height: 2),
             _infoRow('الخصم', '-\$${discountAmount.toStringAsFixed(2)}', valueColor: Colors.green),
@@ -731,7 +980,9 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
             _amountCol('المتبقي', remaining, remaining > 0 ? Colors.red : Colors.grey),
           ]),
           const SizedBox(height: 8),
-          _buildInvoiceActions(inv, isPaid: isPaid, remaining: remaining, periodLabel: '${_arabicMonth(inv['month'])} ${inv['year']}'),
+          // Closing settles this bill only. The arrears are separate debts and are not taken by closing an
+          // invoice, so the close dialog is given the invoice's own remainder, not the combined card total.
+          _buildInvoiceActions(inv, isPaid: isPaid, remaining: invoiceRemaining, periodLabel: '${_arabicMonth(inv['month'])} ${inv['year']}'),
         ]),
       ),
     );
@@ -764,6 +1015,12 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
         )),
       const SizedBox(width: 6),
       _invoiceMenu(inv, isPaid: isPaid),
+      IconButton(
+        onPressed: () => _sendWhatsApp(inv, periodLabel: periodLabel),
+        icon: const Icon(Icons.chat, size: 18),
+        color: const Color(0xFF25D366),
+        tooltip: 'إرسال الفاتورة عبر واتساب',
+      ),
       // Deleting is offered on every card, including a special invoice, because there is no other
       // way to get rid of one: regenerate needs a reading to re-price and a special invoice has
       // none. The server still refuses anything with money on it.
@@ -774,6 +1031,32 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
         tooltip: 'حذف الفاتورة',
       ),
     ]);
+  }
+
+  /// Composes a short invoice summary and opens WhatsApp on the subscriber's number with it typed
+  /// in. The admin still taps send, which is what keeps the office number from looking automated.
+  Future<void> _sendWhatsApp(dynamic inv, {required String periodLabel}) async {
+    final name = (inv['subscriber_name'] ?? '').toString();
+    final phone = (inv['subscriber_phone'] ?? '').toString();
+    final total = _toDouble(inv['total']);
+    final paid = _toDouble(inv['paid']);
+    final remaining = inv['remaining'] != null ? _toDouble(inv['remaining']) : (total - paid).clamp(0, double.infinity);
+    final number = (inv['invoice_number'] ?? '').toString();
+    final message = 'السلام عليكم $name\n'
+        'فاتورة $periodLabel${number.isEmpty ? '' : ' - رقم $number'}\n'
+        'المبلغ: \$${total.toStringAsFixed(2)}\n'
+        'المدفوع: \$${paid.toStringAsFixed(2)}\n'
+        '${remaining > 0.005 ? 'المتبقي: \$${remaining.toStringAsFixed(2)}' : 'الحالة: مدفوعة'}\n'
+        'شكراً لتعاونكم.';
+    try {
+      await WhatsAppSend.send(phone: phone, message: message);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(e.toString().replaceFirst('Exception: ', '')),
+        backgroundColor: Colors.red,
+      ));
+    }
   }
 
   /// The two corrections that undo a mistake, kept off the row because neither is done to a normal
@@ -942,11 +1225,15 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
           backgroundColor: Colors.green,
         ));
       }
-      _load();
+      if (_toInt(inv['is_special']) == 1) {
+        _loadSpecial();
+      } else {
+        _load();
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('تعذر إرجاع الفاتورة: $e'), backgroundColor: Colors.red));
+          SnackBar(content: Text('تعذر إرجاع الفاتورة: $e'), backgroundColor: Colors.red));
       }
     }
   }
@@ -1032,6 +1319,34 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
       exchangeRate: _rate,
       isPaid: isPaid,
     );
+    // Prefer the Bluetooth thermal printer: it is what the office actually hands the customer.
+    // The PDF path stays as the fallback when no printer is paired, so a receipt can still be
+    // produced on paper via the system print dialog.
+    final printer = PrinterService.instance;
+    if (await printer.checkConnected()) {
+      try {
+        final invoice = Map<String, dynamic>.from(inv as Map);
+        // The thermal receipt reads "discount", the invoice payload carries "discount_amount".
+        invoice['discount'] = _toDouble(inv['discount_amount']);
+        await printer.printInvoiceReceipt(invoice: invoice, exchangeRate: _rate);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(isPaid ? 'تم طباعة الإيصال' : 'تم طباعة الفاتورة'),
+            backgroundColor: Colors.green,
+          ));
+        }
+        try { await ApiService.markInvoicePrinted(_toInt(inv['id'])); } catch (_) {}
+        return;
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('فشلت الطباعة على الطابعة: ${e.toString().replaceFirst('Exception: ', '')}'),
+            backgroundColor: Colors.red,
+          ));
+        }
+        return;
+      }
+    }
     try {
       await Printing.layoutPdf(onLayout: (_) async => doc.save());
     } catch (e) {
@@ -1106,35 +1421,49 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
       return;
     }
     try {
-      await ApiService.closeInvoice(_toInt(inv['id']), amount: amount, note: noteCtl.text.trim());
+      final res = await ApiService.closeInvoice(_toInt(inv['id']), amount: amount, note: noteCtl.text.trim());
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(fullyDiscounted ? 'تم إغلاق الفاتورة (مبلغ مستحق صفر)' : 'تم إغلاق الفاتورة وتسجيلها في حساب المكتب'),
           backgroundColor: Colors.green,
         ));
       }
-      _load();
-      if (mounted) _printInvoice(inv, periodLabel: periodLabel, isPaid: true);
+      // The receipt that follows must print the money the server just booked, not the unpaid row
+      // still held in this card, and a special invoice has to be reloaded from its own list or the
+      // card keeps offering إغلاق on an invoice that is already closed.
+      final closed = Map<String, dynamic>.from(inv as Map);
+      if (res['paid'] != null) closed['paid'] = res['paid'];
+      if (res['remaining'] != null) closed['remaining'] = res['remaining'];
+      if (res['status'] != null) closed['status'] = res['status'];
+      if (_toInt(inv['is_special']) == 1) {
+        _loadSpecial();
+      } else {
+        _load();
+      }
+      if (mounted) _printInvoice(closed, periodLabel: periodLabel, isPaid: true);
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
     }
   }
 
-  Widget _buildSpecialList() {
-    if (_loadingSpecial) return const Center(child: CircularProgressIndicator());
+  List<Widget> _buildSpecialSlivers() {
+    if (_loadingSpecial) {
+      return const [SliverFillRemaining(hasScrollBody: false, child: Center(child: CircularProgressIndicator()))];
+    }
     if (_specialInvoices.isEmpty) {
-      return const Center(child: Text('لا توجد فواتير خاصة', style: TextStyle(color: Colors.grey)));
+      return [const SliverFillRemaining(hasScrollBody: false, child: Center(child: Text('لا توجد فواتير خاصة', style: TextStyle(color: Colors.grey))))];
     }
     final rows = _visibleInvoices;
-    if (rows.isEmpty) return _noResults();
-    return RefreshIndicator(
-      onRefresh: _loadSpecial,
-      child: ListView.builder(
+    if (rows.isEmpty) return [SliverFillRemaining(hasScrollBody: false, child: _noResults())];
+    return [
+      SliverPadding(
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-        itemCount: rows.length,
-        itemBuilder: (ctx, i) => _buildSpecialCard(rows[i]),
+        sliver: SliverList.builder(
+          itemCount: rows.length,
+          itemBuilder: (ctx, i) => _buildSpecialCard(rows[i]),
+        ),
       ),
-    );
+    ];
   }
 
   /// What the page shows when the list has rows but the search has ruled all of them out.

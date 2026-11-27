@@ -40,7 +40,7 @@ pw.Document buildZoneSummaryPdf({
       pw.SizedBox(height: 8),
       // No emoji here: the Amiri font bundled for Arabic has no emoji glyphs, so they render
       // as blank boxes on paper ("Unable to find a font to draw ..."). Plain labels print.
-      _pdfRow('إجمالي التحصيل:', currentMonth != null ? _money(currentMonth['invoice_income']) : '-'),
+      _pdfRow('إجمالي التحصيل:', currentMonth != null ? _money(_toDouble(currentMonth['invoice_income']) + _toDouble(currentMonth['debt_settlement_income'])) : '-'),
       _pdfRow('إجمالي المصاريف:', currentMonth != null ? _money(currentMonth['total_expenses']) : '-'),
       _pdfRow('اشتراكات سنوية:', currentMonth != null ? _money(currentMonth['annual_sub_income']) : '-'),
       _pdfRow('الديون المفتوحة:', _money(openDebts)),

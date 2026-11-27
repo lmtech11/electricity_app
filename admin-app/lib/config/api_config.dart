@@ -22,6 +22,11 @@ class ApiConfig {
       '$baseUrl/api/collectors/$id/opening-balance';
   static String collectorReceiveUrl(int id) =>
       '$baseUrl/api/collectors/$id/receive';
+  // Settlement history and the single-row delete that reverses a تسوية.
+  static String collectorSettlementsUrl(int id) =>
+      '$baseUrl/api/collectors/$id/settlements';
+  static String collectorSettlementUrl(int id, int settlementId) =>
+      '$baseUrl/api/collectors/$id/settlements/$settlementId';
   static String get subscribersUrl => '$baseUrl/api/subscribers';
   static String get subscribersTotalsUrl => '$baseUrl/api/subscribers/totals';
   static String get importExcelUrl => '$baseUrl/api/subscribers/import-excel';
@@ -29,9 +34,14 @@ class ApiConfig {
   static String get invoicesUrl => '$baseUrl/api/invoices';
   static String get paymentsUrl => '$baseUrl/api/payments';
   static String get debtsUrl => '$baseUrl/api/debts';
+  static String debtPaymentUndoUrl(int receiptId) => '$baseUrl/api/debts/payments/$receiptId/undo';
+  static String debtUrl(int id) => '$baseUrl/api/debts/$id';
   static String settleDebtUrl(int id) => '$baseUrl/api/debts/settle/$id';
   static String partialSettleDebtUrl(int id) =>
       '$baseUrl/api/debts/settle/$id/partial';
+  static String get collectPaymentUrl => '$baseUrl/api/payments/collect';
+  static String subscriberDebtsSettleUrl(int id) =>
+      '$baseUrl/api/debts/subscriber/$id/settle';
   static String get dashboardStatsUrl => '$baseUrl/api/dashboard/stats';
   static String get zoneStatsUrl => '$baseUrl/api/zones/stats';
   static String get zonesSummaryUrl => '$baseUrl/api/zones/summary';

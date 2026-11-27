@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'router.dart';
+import 'services/printer_service.dart';
 
 void main() {
   FlutterError.onError = (details) {
@@ -9,6 +10,10 @@ void main() {
   };
   runZonedGuarded(() {
     WidgetsFlutterBinding.ensureInitialized();
+    // Reconnect the office's thermal printer from the last paired device, so a receipt can be
+    // printed straight from الفواتير or الديون without visiting the settings first. Waiting for the
+    // first frame keeps the Bluetooth call off the startup path.
+    unawaited(Future<void>.delayed(const Duration(milliseconds: 400), PrinterService.instance.init));
     runApp(const MyApp());
   }, (error, stack) {
     print('Fatal error: $error');

@@ -29,6 +29,9 @@ final Set<String> _expandedGroups = {};
   bool _bulking = false;
   int? _filterMonth;
   int _filterYear = DateTime.now().year;
+  // "كل الشهور" is month 0. A freeze taken with no month picked belongs to the period being
+  // collected right now, which is exactly what the server falls back to when given no month.
+  int? get _scopeMonth => (_filterMonth != null && _filterMonth! > 0) ? _filterMonth : null;
   Map<String, dynamic>? _totals;
 
   // Extract letter + number from a meter code like ت/1, ت\1, or plain 5
@@ -93,10 +96,10 @@ final Set<String> _expandedGroups = {};
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
-      final subs = await ApiService.getSubscribers();
+      final subs = await ApiService.getSubscribers(month: _scopeMonth, year: _filterYear);
       Map<String, dynamic>? totals;
       try {
-        totals = await ApiService.getSubscribersTotals(month: _filterMonth, year: _filterYear);
+        totals = await ApiService.getSubscribersTotals(month: _scopeMonth, year: _filterYear);
       } catch (_) {}
       if (mounted) setState(() { _subscribers = subs; _totals = totals; _loading = false; });
     } catch (e) { if (mounted) setState(() => _loading = false); }
@@ -140,6 +143,7 @@ final Set<String> _expandedGroups = {};
     if (_selectedIds.isEmpty) return;
     if (_bulking) return;
     final count = _selectedIds.length;
+    final scope = _scopeMonth != null ? ' عن ${arabicMonths[_scopeMonth! - 1]}' : '';
     final action = isActive ? 'تفعيل' : 'تجميد (تعطيل)';
     final confirm = await showDialog<bool>(
       context: context,
@@ -147,7 +151,7 @@ final Set<String> _expandedGroups = {};
         textDirection: TextDirection.rtl,
         child: AlertDialog(
           title: Text(action),
-          content: Text('هل تريد ${isActive ? 'إعادة تفعيل' : 'تجميد'} $count مشترك؟'),
+          content: Text('هل تريد ${isActive ? 'إعادة تفعيل' : 'تجميد'} $count مشترك$scope؟'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
             ElevatedButton(
@@ -161,7 +165,8 @@ final Set<String> _expandedGroups = {};
     if (confirm != true) return;
     setState(() => _bulking = true);
     try {
-      await ApiService.bulkUpdateSubscribers(_selectedIds.toList(), isActive);
+      await ApiService.bulkUpdateSubscribers(
+          _selectedIds.toList(), isActive, month: _scopeMonth, year: _filterYear);
       if (!mounted) return;
       setState(() {
         _selectedIds.clear();
@@ -170,7 +175,7 @@ final Set<String> _expandedGroups = {};
       });
       _load();
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('تم ${isActive ? 'تفعيل' : 'تجميد'} $count مشترك بنجاح'),
+        content: Text('تم ${isActive ? 'تفعيل' : 'تجميد'} $count مشترك$scope بنجاح'),
         backgroundColor: Colors.green,
       ));
     } catch (e) {

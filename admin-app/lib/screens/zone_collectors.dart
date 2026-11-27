@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import '../services/api_service.dart';
 import '../widgets/month_year_filter.dart';
+import '../widgets/settlement_history.dart';
 
 class ZoneCollectors extends StatefulWidget {
   final String zoneName;
@@ -33,7 +34,7 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
       final raw = await ApiService.getCollectors(zone: _arabicZone);
       final enriched = (await Future.wait(raw.map((c) async {
         try {
-          final s = await ApiService.getCollectorStats(c['id'], month: _filterMonth, year: _filterYear);
+          final s = await ApiService.getCollectorStats(c['id'], month: _filterMonth, year: _filterYear, zone: _arabicZone);
           return <String, dynamic>{...c as Map<String, dynamic>, ...s as Map<String, dynamic>};
         } catch (_) { return c as Map<String, dynamic>; }
       }))).cast<Map<String, dynamic>>();
@@ -278,6 +279,17 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
               label: const Text('تسوية'),
               style: TextButton.styleFrom(foregroundColor: Colors.green.shade700),
             ),
+            TextButton.icon(
+              onPressed: () => SettlementHistory.show(
+                context,
+                collectorId: c['id'] as int,
+                collectorName: (c['name'] ?? '').toString(),
+                onChanged: _load,
+              ),
+              icon: const Icon(Icons.history, size: 18),
+              label: const Text('التسويات'),
+              style: TextButton.styleFrom(foregroundColor: Colors.blueGrey.shade700),
+            ),
             if (!isOffice)
               IconButton(
                 icon: const Icon(Icons.delete, size: 20, color: Colors.red),
@@ -362,15 +374,55 @@ class _ZoneCollectorsState extends State<ZoneCollectors> {
       return;
     }
     try {
-      await ApiService.receiveFromCollector(c['id'], amount, note: noteCtl.text.trim());
+      final settlementId = await ApiService.receiveFromCollector(c['id'], amount, note: noteCtl.text.trim());
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تمت تسوية \$${amount.toStringAsFixed(2)} لـ $name'), backgroundColor: Colors.green));
         _load();
+        _showSettleSnack(amount, settlementId, c);
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
       }
     }
+  }
+
+  /// Confirms a تسوية and, for a few seconds, leaves a تراجع wired straight to the row that was
+  /// just written. The mistake this is built for is the double tap: two identical rows a second
+  /// apart, found while the receipt is still in front of the admin.
+  void _showSettleSnack(double amount, int? settlementId, dynamic c) {
+    final name = (c['name'] ?? '').toString();
+    if (settlementId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('تمت تسوية \$${amount.toStringAsFixed(2)} لـ $name'),
+        backgroundColor: Colors.green,
+      ));
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      duration: const Duration(seconds: 6),
+      content: Text('تمت تسوية \$${amount.toStringAsFixed(2)} لـ $name'),
+      backgroundColor: Colors.green,
+      action: SnackBarAction(
+        label: 'تراجع',
+        textColor: Colors.white,
+        onPressed: () async {
+          try {
+            await ApiService.undoCollectorSettlement(c['id'] as int, settlementId);
+            _load();
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('تم استرجاع \$${amount.toStringAsFixed(2)} إلى رصيد $name'),
+              backgroundColor: Colors.orange.shade800,
+            ));
+          } catch (e) {
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(e.toString().replaceFirst('Exception: ', '')),
+              backgroundColor: Colors.red,
+            ));
+          }
+        },
+      ),
+    ));
   }
 }

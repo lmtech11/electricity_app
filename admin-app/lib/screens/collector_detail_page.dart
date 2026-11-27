@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import '../services/api_service.dart';
 import '../widgets/month_year_filter.dart';
+import '../widgets/settlement_history.dart';
 
 class CollectorDetailPage extends StatefulWidget {
   final int collectorId;
@@ -42,7 +43,7 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
   Future<void> _load() async {
     setState(() => _loading = true);
     try {
-      final stats = await ApiService.getCollectorStats(widget.collectorId, month: _filterMonth, year: _filterYear);
+      final stats = await ApiService.getCollectorStats(widget.collectorId, month: _filterMonth, year: _filterYear, zone: widget.zone);
       if (mounted) setState(() { _stats = stats; _subscribers = (stats['subscribers'] as List<dynamic>?) ?? []; _receipts = (stats['receipts'] as List<dynamic>?) ?? []; _loading = false; });
     } catch (e) { if (mounted) setState(() => _loading = false); }
   }
@@ -61,6 +62,68 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
           : RefreshIndicator(onRefresh: _load, child: _buildContent())),
       ]),
     ));
+  }
+
+  bool _undoing = false;
+
+  /// Asks before undoing: the money goes back onto the customer's debt and off this collector.
+  Future<void> _confirmUndoDebtPayment(Map<String, dynamic> r) async {
+    final amount = ((r['amount'] as num?) ?? 0).toDouble();
+    final name = (r['subscriber_name'] ?? '').toString();
+    final reasonCtl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('التراجع عن دفعة دين'),
+          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(
+              'سيتم إلغاء دفعة \$${amount.toStringAsFixed(2)} من $name.\n'
+              '• يعود المبلغ ديناً على المشترك.\n'
+              '• يُحذف السند من سجل ${widget.collectorName} ويُخصم من رصيده.',
+              style: const TextStyle(height: 1.6),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: reasonCtl,
+              decoration: const InputDecoration(labelText: 'السبب (اختياري)', border: OutlineInputBorder()),
+            ),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+              child: const Text('تراجع عن الدفعة'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final reason = reasonCtl.text.trim();
+    reasonCtl.dispose();
+    if (ok != true || !mounted) return;
+
+    setState(() => _undoing = true);
+    try {
+      final res = await ApiService.undoDebtPayment((r['id'] as num).toInt(), reason: reason);
+      if (!mounted) return;
+      final owed = ((res['debt_owed_again'] as num?) ?? amount).toDouble();
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('تم التراجع. أصبح على $name دين \$${owed.toStringAsFixed(2)}'),
+        backgroundColor: Colors.green,
+      ));
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(e.toString().replaceFirst('Exception: ', '')),
+        backgroundColor: Colors.red,
+      ));
+    } finally {
+      if (mounted) setState(() => _undoing = false);
+    }
   }
 
   /// The invoice / old-debt / total lines for one receipt, worded as on the customer's receipt.
@@ -120,6 +183,17 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
               label: const Text('تسوية'),
               style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
             ),
+            TextButton.icon(
+              onPressed: () => SettlementHistory.show(
+                context,
+                collectorId: widget.collectorId,
+                collectorName: widget.collectorName,
+                onChanged: _load,
+              ),
+              icon: const Icon(Icons.history, size: 16),
+              label: const Text('التسويات'),
+              style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+            ),
           ]),
         ]),
       )),
@@ -155,6 +229,16 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: _receiptBreakdown(r).map((l) => Text(l, style: const TextStyle(fontSize: 11, color: Colors.black54))).toList(),
+              ),
+            ),
+            // Only a debt payment can be undone from here; invoice receipts have their own flow.
+            if (r['source'] == 'debt') Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: TextButton.icon(
+                onPressed: _undoing ? null : () => _confirmUndoDebtPayment(r as Map<String, dynamic>),
+                icon: const Icon(Icons.undo, size: 16, color: Colors.red),
+                label: const Text('تراجع عن الدفعة', style: TextStyle(color: Colors.red)),
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
               ),
             ),
           ],
@@ -293,11 +377,11 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
                   }
                   setDialogState(() => saving = true);
                   try {
-                    await ApiService.receiveFromCollector(widget.collectorId, amount, note: noteCtl.text);
+                    final settlementId = await ApiService.receiveFromCollector(widget.collectorId, amount, note: noteCtl.text);
                     if (!ctx.mounted) return;
                     Navigator.pop(ctx);
                     _load();
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تم تسجيل الاستلام: \$${amount.toStringAsFixed(2)}'), backgroundColor: Colors.green));
+                    _showSettleSnack(amount, settlementId, settle);
                   } catch (e) {
                     setDialogState(() => saving = false);
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
@@ -310,6 +394,45 @@ class _CollectorDetailPageState extends State<CollectorDetailPage> {
         ),
       ),
     );
+  }
+
+  /// Confirms the entry and, for a few seconds, leaves a تراجع wired straight to the row that was
+  /// just written. The mistake this is built for is the double tap: two identical rows a second
+  /// apart, found while the receipt is still in front of the admin.
+  void _showSettleSnack(double amount, int? settlementId, bool settle) {
+    final headline = settle
+        ? 'تمت تسوية \$${amount.toStringAsFixed(2)}'
+        : 'تم تسجيل الاستلام: \$${amount.toStringAsFixed(2)}';
+    if (settlementId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(headline), backgroundColor: Colors.green));
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      duration: const Duration(seconds: 6),
+      content: Text(headline),
+      backgroundColor: Colors.green,
+      action: SnackBarAction(
+        label: 'تراجع',
+        textColor: Colors.white,
+        onPressed: () async {
+          try {
+            await ApiService.undoCollectorSettlement(widget.collectorId, settlementId);
+            _load();
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text('تم استرجاع \$${amount.toStringAsFixed(2)} إلى رصيد ${widget.collectorName}'),
+              backgroundColor: Colors.orange.shade800,
+            ));
+          } catch (e) {
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(e.toString().replaceFirst('Exception: ', '')),
+              backgroundColor: Colors.red,
+            ));
+          }
+        },
+      ),
+    ));
   }
 
   Widget _infoRow(String l, String v, {Color? valueColor}) => Padding(

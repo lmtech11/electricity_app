@@ -139,6 +139,44 @@ class _ZoneDebtsState extends State<ZoneDebts> {
     catch (e) { if (!mounted) return; ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red)); }
   }
 
+  Future<void> _editAmount(dynamic d) async {
+    final id = (d['id'] as num).toInt();
+    final current = ((d['amount'] as num?) ?? 0).toDouble();
+    final amountCtl = TextEditingController(text: current.toStringAsFixed(2));
+    final result = await showDialog<double>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
+      title: const Text('تعديل مبلغ الدين'),
+      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('يتم تعديل المبلغ فقط، من دون إنشاء أي سجل أو قيد جديد.'),
+        const SizedBox(height: 12),
+        TextField(
+          controller: amountCtl, keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'المبلغ', border: OutlineInputBorder(), prefixText: '\$ '),
+        ),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+        ElevatedButton(onPressed: () {
+          final amt = double.tryParse(amountCtl.text);
+          if (amt == null || amt < 0) {
+            ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: Text('مبلغ غير صالح'), backgroundColor: Colors.red));
+            return;
+          }
+          Navigator.pop(ctx, amt);
+        }, child: const Text('حفظ')),
+      ],
+    )));
+    if (result == null) return;
+    try {
+      await ApiService.updateDebt(id, result);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تعديل المبلغ'), backgroundColor: Colors.green));
+      _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+    }
+  }
+
   Widget _sectionHeader(String title, Color color) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
@@ -311,6 +349,14 @@ class _ZoneDebtsState extends State<ZoneDebts> {
                   onPressed: () => _partialSettle((d['id'] as num).toInt(), ((d['amount'] as num?) ?? 0).toDouble()),
                   child: const Text('تسوية جزئية'),
                 ),
+                if ((d['invoice_id'] ?? null) == null) ...[
+                  const SizedBox(width: 8),
+                  TextButton.icon(
+                    onPressed: () => _editAmount(d),
+                    icon: const Icon(Icons.edit, size: 18),
+                    label: const Text('تعديل المبلغ'),
+                  ),
+                ],
               ],
             ),
           ],

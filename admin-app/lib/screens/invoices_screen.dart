@@ -4,6 +4,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import '../services/api_service.dart';
+import '../services/printer_service.dart';
 import '../widgets/month_year_filter.dart';
 
 class InvoicesScreen extends StatefulWidget {
@@ -64,7 +65,7 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         status: _statusFilter,
         month: _filterMonth?.toString(),
         year: _filterYear.toString(),
-        collectorId: _selectedCollectorId?.toString(),
+        collectedBy: _selectedCollectorId?.toString(),
         neighborhood: _selectedNeighborhood,
       );
       if (mounted) setState(() {
@@ -342,31 +343,45 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
                 ]),
               )
             : RefreshIndicator(
+                // One scroll view for the header and the cards. The header (summary row, tabs,
+                // month picker, collector and neighbourhood filters) is taller than a phone screen
+                // on its own, so it used to sit in a fixed block above an Expanded list, squeezing
+                // the list to nothing and leaving the invoices bunched at the bottom. As slivers the
+                // header scrolls away with the cards, and the list always gets the full height.
                 onRefresh: _load,
-                child: Column(children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                    child: Column(children: [
-                      _buildSummaryRow(),
-                      const SizedBox(height: 12),
-                      _buildStatusTabs(),
-                      const SizedBox(height: 10),
-                      _buildFilterRow(),
-                    ]),
-                  ),
-                  Expanded(child: _invoices.isEmpty
-                    ? const Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                        Icon(Icons.receipt_long, size: 64, color: Colors.grey),
-                        SizedBox(height: 16),
-                        Text('لا توجد فواتير', style: TextStyle(color: Colors.grey)),
-                      ]))
-                    : ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-                        itemCount: _invoices.length,
-                        itemBuilder: (ctx, i) => _buildInvoiceCard(_invoices[i]),
+                child: CustomScrollView(
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                        child: Column(children: [
+                          _buildSummaryRow(),
+                          const SizedBox(height: 12),
+                          _buildStatusTabs(),
+                          const SizedBox(height: 10),
+                          _buildFilterRow(),
+                        ]),
+                      ),
+                    ),
+                    if (_invoices.isEmpty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                          Icon(Icons.receipt_long, size: 64, color: Colors.grey),
+                          SizedBox(height: 16),
+                          Text('لا توجد فواتير', style: TextStyle(color: Colors.grey)),
+                        ])),
                       )
-                  ),
-                ]),
+                    else
+                      SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                        sliver: SliverList.builder(
+                          itemCount: _invoices.length,
+                          itemBuilder: (ctx, i) => _buildInvoiceCard(_invoices[i]),
+                        ),
+                      ),
+                  ],
+                ),
               ),
       ),
     );
@@ -380,6 +395,10 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
       Expanded(child: _summaryCard('جزئية 🟡', Colors.orange, _num(s?['partial'], 'count'), _total(s?['partial']))),
       const SizedBox(width: 8),
       Expanded(child: _summaryCard('غير مدفوعة ❌', Colors.red, _num(s?['unpaid'], 'count'), _total(s?['unpaid']))),
+      // Counted off the receipts, so it is the invoices this collector actually took money on,
+      // which is not the same set as the ones sitting on "paid".
+      const SizedBox(width: 8),
+      Expanded(child: _summaryCard('جباها 💵', const Color(0xFF6A1B9A), _num(s?['collected'], 'count'), _total(s?['collected']))),
     ]);
   }
 
@@ -491,9 +510,9 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
     final status = (inv['status'] ?? '').toString();
     final total = (inv['total'] as num?)?.toDouble() ?? 0;
     final paid = (inv['paid'] as num?)?.toDouble() ?? 0;
-    final remaining = total - paid;
-    final discountAmount = _toDouble(inv['discount_amount']);
     final oldDebt = _toDouble(inv['old_debt_total']);
+    final remaining = (total - paid) + oldDebt;
+    final discountAmount = _toDouble(inv['discount_amount']);
     final isPaid = paid > 0 || status == 'paid';
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
@@ -521,6 +540,14 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
                 ),
               ),
             _statusBadge(status),
+            // On the card itself next to the other per-invoice actions, so printing from the phone
+            // does not mean opening the الديون tab or using the PDF share sheet.
+            IconButton(
+              onPressed: () => _printInvoice(inv, isPaid: isPaid),
+              icon: const Icon(Icons.print_outlined, size: 18),
+              color: const Color(0xFF0D47A1),
+              tooltip: 'طباعة الفاتورة',
+            ),
             _invoiceMenu(inv, isPaid: isPaid),
             // Visible on every card, so a wrong invoice can be removed without hunting through a
             // menu. The server refuses anything carrying money.
@@ -532,7 +559,13 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
             ),
           ]),
           const SizedBox(height: 6),
-          _infoRow('الجابي', inv['collector_name'] ?? ''),
+          // الجابي is whoever took the money; the meter reader is shown separately and only when
+          // it is a different person, so the card does not imply the reader collected it.
+          _infoRow('الجابي', inv['collected_by_name'] ?? inv['collector_name'] ?? ''),
+          if ((inv['collected_by_name'] ?? '') != (inv['collector_name'] ?? '') && (inv['collector_name'] ?? '') != '') ...[
+            const SizedBox(height: 2),
+            _infoRow('قارئ العداد', inv['collector_name'] ?? ''),
+          ],
           const SizedBox(height: 2),
           _infoRow('الشهر', '${_arabicMonth(inv['month'])} ${inv['year']}'),
           // What the customer already owed before this bill, on the same line the receipt calls
@@ -557,6 +590,61 @@ class _InvoicesScreenState extends State<InvoicesScreen> {
         ]),
       ),
     );
+  }
+
+  /// Prints the current state of an invoice on the paired thermal printer.
+  ///
+  /// The paper mirrors the card on purpose: when the customer still has arrears, the receipt shows
+  /// the bill and the "دين سابق" that make up the same "المتبقي" figure the office is looking at,
+  /// so the two cannot disagree. Printing never changes what is owed.
+  Future<void> _printInvoice(dynamic inv, {required bool isPaid}) async {
+    final printer = PrinterService.instance;
+    final connected = await printer.checkConnected();
+    if (!connected) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('لا توجد طابعة متصلة. اربطها من الإعدادات > إعدادات الطابعة'),
+          backgroundColor: Colors.red,
+        ));
+      }
+      return;
+    }
+    try {
+      final rateData = await ApiService.getExchangeRate();
+      final rate = _toDouble(rateData['rate']);
+      final total = _toDouble(inv['total']);
+      final paid = _toDouble(inv['paid']);
+      final oldDebt = _toDouble(inv['old_debt_total']);
+      final invoice = Map<String, dynamic>.from(inv as Map);
+      if (oldDebt > 0.005) {
+        await printer.printCombinedReceipt(
+          invoice: invoice,
+          customer: {
+            'subscriber_name': inv['subscriber_name'],
+            'zone': inv['zone'],
+            'meter_number': inv['meter_number'],
+            'ampere': inv['ampere'],
+            'old_debt_total': oldDebt,
+            'total_due': (total - paid) + oldDebt,
+          },
+          exchangeRate: rate,
+          paidAmount: paid,
+          remainingTotal: (total - paid) + oldDebt,
+        );
+      } else {
+        await printer.printInvoiceReceipt(invoice: invoice, exchangeRate: rate);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(isPaid ? 'تم طباعة الإيصال' : 'تم طباعة الفاتورة'),
+          backgroundColor: Colors.green,
+        ));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('فشلت الطباعة: ${e.toString().replaceFirst('Exception: ', '')}'), backgroundColor: Colors.red));
+      }
+    }
   }
 
   /// The two corrections that undo a mistake, kept behind one menu because neither is done to a normal

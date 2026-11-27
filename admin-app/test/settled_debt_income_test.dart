@@ -21,11 +21,15 @@ void main() {
     });
 
     test('it is computed from what was actually settled, in the month it was settled', () {
-      // settled_at rather than the debt's original month, otherwise settling an old bill would
-      // retroactively raise a collection figure for a period that has already closed.
-      expect(serverDashboard, contains('FROM debt_settlements'));
-      expect(serverDashboard, contains("strftime('%m', settled_at)"));
-    });
+          // settled_at rather than the debt's original month, otherwise settling an old bill would
+          // retroactively raise a collection figure for a period that has already closed. The month
+          // is a [start, end) window over settled_at, which keeps month boundaries correct for the
+          // server timezone where strftime (UTC) would not.
+          expect(serverDashboard, contains('FROM debt_settlements'));
+          expect(serverDashboard, contains('settled_at >= ? AND settled_at < ?'));
+          expect(serverDashboard, isNot(contains("strftime('%m', settled_at)")),
+              reason: 'month selection must follow the window over settled_at, not a UTC strftime');
+        });
 
     for (final (name, source) in [
       ('office dashboard', dashboard),

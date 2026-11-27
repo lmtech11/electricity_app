@@ -29,6 +29,9 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
   int _currentSubscriberTab = 0;
   int? _filterMonth;
   int _filterYear = DateTime.now().year;
+  // "كل الشهور" is month 0. A freeze taken with no month picked belongs to the period being
+  // collected right now, which is exactly what the server falls back to when given no month.
+  int? get _scopeMonth => (_filterMonth != null && _filterMonth! > 0) ? _filterMonth : null;
   Map<String, dynamic>? _totals;
   final FocusNode _listFocus = FocusNode();
   int? _selectedId;
@@ -179,10 +182,11 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
     if (!mounted) return;
     setState(() { _loading = true; _error = null; _subscribers = []; });
     try {
-      final subscribers = await ApiService.getSubscribers(zone: _arabicZone);
+      final subscribers = await ApiService.getSubscribers(
+        zone: _arabicZone, month: _scopeMonth, year: _filterYear);
       Map<String, dynamic>? totals;
       try {
-        totals = await ApiService.getSubscribersTotals(zone: _arabicZone, month: _filterMonth, year: _filterYear);
+        totals = await ApiService.getSubscribersTotals(zone: _arabicZone, month: _scopeMonth, year: _filterYear);
       } catch (_) {}
       if (mounted) setState(() { _subscribers = subscribers; _totals = totals; _loading = false; });
     } catch (e) {
@@ -1313,12 +1317,14 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
     final count = _bulkSelectedIds.length;
     setState(() => _bulking = true);
     try {
-      await ApiService.bulkUpdateSubscribers(_bulkSelectedIds.toList(), active);
+      await ApiService.bulkUpdateSubscribers(
+          _bulkSelectedIds.toList(), active, month: _scopeMonth, year: _filterYear);
       if (!mounted) return;
       setState(() { _bulkSelection = false; _bulkSelectedIds.clear(); _bulking = false; });
       _load();
+      final scope = _scopeMonth != null ? ' عن ${arabicMonths[_scopeMonth! - 1]}' : '';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('تم ${active ? 'تفعيل' : 'تجميد'} $count مشترك بنجاح'), backgroundColor: Colors.green,
+        content: Text('تم ${active ? 'تفعيل' : 'تجميد'} $count مشترك$scope بنجاح'), backgroundColor: Colors.green,
       ));
     } catch (e) {
       if (!mounted) return;
@@ -1376,9 +1382,38 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
     Text(value, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0D47A1))),
   ]);
 
+  Future<void> _resetCounter(dynamic s) async {
+    final id = (s['id'] as num).toInt();
+    final confirm = await showDialog<bool>(context: context, builder: (ctx) => Directionality(textDirection: TextDirection.rtl, child: AlertDialog(
+      title: const Text('تصفير العداد'),
+      content: Text('سيتم تصفير العداد الحالي للمشترك ${s['name']} إلى صفر ليبدأ الاحتساب من جديد. المبالغ المفوترة سابقاً تبقى كما هي.'),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')), ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('تصفير'))],
+    )));
+    if (confirm != true) return;
+    try {
+      await ApiService.resetSubscriberCounter(id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تصفير العداد'), backgroundColor: Colors.green));
+      _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')), backgroundColor: Colors.red));
+    }
+  }
+
   Widget _buildSubscriberCard(dynamic s, {required bool selected}) {
     final active = _toInt(s['is_active']) == 1;
-    final hasPhoto = s['lastReading'] != null && (s['lastReading']['photo_uri'] as String? ?? '').isNotEmpty;
+    final lr = s['lastReading'] is Map ? s['lastReading'] as Map : null;
+    final bp = BillingPeriod.forReading();
+    // The card rolls over on the 25th: when the most recent reading belongs to a previous month,
+    // that month's ending counter is shown as this month's "العداد السابق" and the new counter is
+    // shown as waiting, instead of continuing to display the old month's old/new pair.
+    final lastIsCurrent = lr != null &&
+        _toInt(lr['month']) == bp.month &&
+        _toInt(lr['year']) == bp.year;
+    // The camera icon reflects THIS month's photo, so on a new reading month it stays grey until
+    // the collector photographs this month's meter.
+    final hasPhoto = lastIsCurrent && (lr?['photo_uri'] as String? ?? '').isNotEmpty;
     return MouseRegion(
       cursor: active ? SystemMouseCursors.click : SystemMouseCursors.basic,
       child: Opacity(
@@ -1418,20 +1453,27 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
                     Text('تركيب غير مدفوع: \$${_toDouble(s['installation_value']).toStringAsFixed(2)}', style: const TextStyle(color: Colors.orange, fontWeight: FontWeight.bold)),
                   if ((s['debtTotal'] ?? 0) > 0)
                     Text('الديون: \$${((s['debtTotal'] as num?) ?? 0).toStringAsFixed(2)}', style: const TextStyle(color: Colors.red)),
-                  if (s['lastReading'] is Map && (s['lastReading']['new_reading'] != null))
+                  if (lr != null && lr['new_reading'] != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Container(
                         width: double.infinity,
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                         decoration: BoxDecoration(color: const Color(0xFF0D47A1).withOpacity(0.06), borderRadius: BorderRadius.circular(8)),
-                        child: Row(children: [
-                          Expanded(child: _counterMini('العداد السابق', _toDouble(s['lastReading']['old_reading']).toStringAsFixed(0))),
-                          Expanded(child: _counterMini('العداد الجديد', _toDouble(s['lastReading']['new_reading']).toStringAsFixed(0))),
-                          Expanded(child: _counterMini('الاستهلاك', '${_toDouble(s['lastReading']['consumption']).toStringAsFixed(0)} ك')),]),
+                        child: lastIsCurrent
+                            ? Row(children: [
+                                Expanded(child: _counterMini('العداد السابق', _toDouble(lr['old_reading']).toStringAsFixed(0))),
+                                Expanded(child: _counterMini('العداد الجديد', _toDouble(lr['new_reading']).toStringAsFixed(0))),
+                                Expanded(child: _counterMini('الاستهلاك', '${_toDouble(lr['consumption']).toStringAsFixed(0)} ك')),
+                              ])
+                            : Row(children: [
+                                Expanded(child: _counterMini('العداد السابق', _toDouble(lr['new_reading']).toStringAsFixed(0))),
+                                Expanded(child: _counterMini('العداد الجديد', 'بانتظار القراءة')),
+                                Expanded(child: _counterMini('الاستهلاك', '—')),
+                              ]),
                       ),
                     ),
-                  if (s['lastReading'] == null)
+                  if (lr == null)
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Text('لا توجد قراءة بعد', style: TextStyle(fontSize: 12, color: Colors.grey[500])),
@@ -1451,6 +1493,11 @@ class _ZoneSubscribersState extends State<ZoneSubscribers> {
                   icon: const Icon(Icons.edit_note, size: 20, color: Colors.indigo),
                   onPressed: () => _showEditCounterDialog(s),
                   tooltip: 'تصحيح العداد',
+                ),
+                IconButton(
+                  icon: const Icon(Icons.border_color, size: 20, color: Color(0xFF00897B)),
+                  onPressed: () => _resetCounter(s),
+                  tooltip: 'تصفير العداد',
                 ),
                 if (active) IconButton(
                   icon: const Icon(Icons.edit, size: 20, color: Color(0xFF0D47A1)),

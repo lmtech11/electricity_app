@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../services/api_service.dart';
+import 'settings_screen.dart';
 
 String formatLBP(double usdAmount, double exchangeRate) {
   final lbp = (usdAmount * exchangeRate).round();
@@ -74,9 +75,40 @@ class _ZoneSettingsState extends State<ZoneSettings> {
             : ListView(
                 padding: const EdgeInsets.all(16),
                 shrinkWrap: true,
-                children: [_buildPricingSection(), const SizedBox(height: 24), _buildExchangeRateSection()],
+                children: [
+                  _buildPrinterLinkCard(),
+                  const SizedBox(height: 24),
+                  _buildPricingSection(),
+                  const SizedBox(height: 24),
+                  _buildExchangeRateSection(),
+                ],
               ),
       ),
+    );
+  }
+
+  Widget _buildPrinterLinkCard() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('الطابعة', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 12),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.print, size: 28),
+            title: const Text('إعداد الطابعة', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            subtitle: const Text('البحث عن طابعات البلوتوث والاتصال بها لطباعة الفواتير'),
+            trailing: const Icon(Icons.chevron_left),
+            onTap: () async {
+              await Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const SettingsScreen()),
+              );
+              if (mounted) setState(() {});
+            },
+          ),
+        ),
+      ],
     );
   }
 

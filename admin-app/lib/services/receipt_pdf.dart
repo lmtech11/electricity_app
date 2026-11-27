@@ -179,8 +179,13 @@ class ReceiptPdf {
     String? date,
     bool isPaid = true,
   }) {
-    final paidAmount = isPaid ? total : 0;
-    final remainingAmount = isPaid ? 0 : (remaining > 0 ? remaining : total - paid);
+    // A settled sheet carries the money actually paid: the invoice's own figure once anything has
+    // been booked against it (a close prints the amount just collected, not the whole bill), and
+    // the total as the settled fallback for a receipt handed over before a payment was recorded.
+    final paidAmount = isPaid ? (paid > 0 ? paid : total) : 0;
+    final remainingAmount = isPaid
+        ? (total - paidAmount > 0.005 ? total - paidAmount : 0)
+        : (remaining > 0 ? remaining : total - paid);
     final phones = phonesFor(zone);
 
     // Every value on the receipt is a name, a number or a figure, so each keeps its own direction

@@ -137,10 +137,14 @@ class ApiService {
     return ((res as Map<String, dynamic>)['hoods'] as List<dynamic>? ?? []).cast<String>();
   }
 
-  static Future<Map<String, dynamic>> getCollectorStats(int id, {int? month, int? year}) async {
+  /// [zone] scopes the month's figures to one zone. It only matters for the office account, whose
+  /// receipts span every zone; without it the office's whole month is reported under each zone in
+  /// turn and the same money is counted twice across the two screens.
+  static Future<Map<String, dynamic>> getCollectorStats(int id, {int? month, int? year, String? zone}) async {
     final p = <String, String>{};
     if (month != null) p['month'] = month.toString();
     if (year != null) p['year'] = year.toString();
+    if (zone != null && zone.isNotEmpty) p['zone'] = zone;
     return await _get(ApiConfig.collectorStatsUrl(id), params: p.isNotEmpty ? p : null);
   }
 
@@ -148,19 +152,36 @@ class ApiService {
     await _put(ApiConfig.collectorOpeningBalanceUrl(id), body: {'opening_balance': amount});
   }
 
-  static Future<void> receiveFromCollector(int id, double amount, {String note = ''}) async {
-    await _post(ApiConfig.collectorReceiveUrl(id), body: {'amount': amount, 'note': note});
+  /// Returns the new settlement's id so the caller can offer تراجع on it immediately.
+  static Future<int?> receiveFromCollector(int id, double amount, {String note = ''}) async {
+    final res = await _post(ApiConfig.collectorReceiveUrl(id), body: {'amount': amount, 'note': note});
+    return (res is Map ? (res['id'] as num?)?.toInt() : null);
+  }
+
+  /// Every تسوية recorded against this account, newest first.
+  static Future<List<dynamic>> getCollectorSettlements(int id) async {
+    return await _get(ApiConfig.collectorSettlementsUrl(id)) as List<dynamic>;
+  }
+
+  /// Reverses one تسوية. The balance is a running sum over this table, so dropping the row puts
+  /// the collector's balance back exactly where it was before the mistake.
+  static Future<void> undoCollectorSettlement(int id, int settlementId) async {
+    await _delete(ApiConfig.collectorSettlementUrl(id, settlementId));
   }
 
   static Future<List<dynamic>> getSubscribers({
     String? search,
     String? zone,
     String? status,
+    int? month,
+    int? year,
   }) async {
     final p = <String, String>{};
     if (search != null && search.isNotEmpty) p['search'] = search;
     if (zone != null) p['zone'] = zone;
     if (status != null) p['status'] = status;
+    if (month != null) p['month'] = month.toString();
+    if (year != null) p['year'] = year.toString();
     return await _get(
       ApiConfig.subscribersUrl,
       params: p.isNotEmpty ? p : null,
@@ -200,8 +221,29 @@ class ApiService {
   static Future<void> activateSubscriber(int id) async {
     await _put('${ApiConfig.subscriberUrl(id)}/activate');
   }
-  static Future<void> bulkUpdateSubscribers(List<int> ids, bool isActive) async {
-    await _put('${ApiConfig.subscribersUrl}/bulk-status', body: {'ids': ids, 'is_active': isActive});
+
+  /// Admin-only: resets the running meter counter to zero so the next reading starts from 0.
+  /// Billed amounts are left untouched.
+  static Future<Map<String, dynamic>> resetSubscriberCounter(int id) async {
+    return await _put('${ApiConfig.subscriberUrl(id)}/reset-counter');
+  }
+  /// Freezes/unfreezes for [month]/[year]. The server defaults to the period being collected
+  /// right now, so a caller that does not know about periods behaves exactly as before.
+  static Future<void> bulkUpdateSubscribers(
+    List<int> ids,
+    bool isActive, {
+    int? month,
+    int? year,
+  }) async {
+    await _put(
+      '${ApiConfig.subscribersUrl}/bulk-status',
+      body: {
+        'ids': ids,
+        'is_active': isActive,
+        if (month != null) 'month': month,
+        if (year != null) 'year': year,
+      },
+    );
   }
   // Admin-only counter correction. The server recomputes consumption/amount, refreshes the
   // linked invoice and debt, chains any later months, and writes an audit entry.
@@ -228,6 +270,7 @@ class ApiService {
     String? status,
     String? zone,
     String? collectorId,
+    String? collectedBy,
     String? neighborhood,
   }) async {
     final p = <String, String>{};
@@ -236,6 +279,8 @@ class ApiService {
     if (status != null) p['status'] = status;
     if (zone != null) p['zone'] = zone;
     if (collectorId != null) p['collector_id'] = collectorId;
+    // Filters on who took the money, not who read the meter.
+    if (collectedBy != null) p['collected_by'] = collectedBy;
     if (neighborhood != null) p['neighborhood'] = neighborhood;
     return await _get(ApiConfig.invoicesUrl, params: p.isNotEmpty ? p : null);
   }
@@ -262,6 +307,41 @@ class ApiService {
 
   static Future<Map<String, dynamic>> addDebt(int subscriberId, double amount, {String note = ''}) async {
     return await _post(ApiConfig.debtsUrl, body: {'subscriber_id': subscriberId, 'amount': amount, 'note': note}) as Map<String, dynamic>;
+  }
+
+  /// Admin-only: corrects a standalone debt's amount. Creates no settlement, receipt or balance
+  /// entry; a debt tied to a bill is refused by the server and must be corrected via the invoice.
+  static Future<Map<String, dynamic>> updateDebt(int id, double amount) async {
+    return await _put(ApiConfig.debtUrl(id), body: {'amount': amount}) as Map<String, dynamic>;
+  }
+
+  /// Collects against an invoice, letting the server split the money: the arrears oldest first,
+  /// then this month's bill, then an unpaid installation value. The server refuses an
+  /// amount above the whole outstanding, so the office cannot take more than is owed.
+  static Future<Map<String, dynamic>> collectPayment({
+    required int invoiceId,
+    required int subscriberId,
+    required double amount,
+    String? clientOpId,
+  }) async {
+    return await _post(ApiConfig.collectPaymentUrl, body: {
+      'invoice_id': invoiceId,
+      'subscriber_id': subscriberId,
+      'amount': amount,
+      if (clientOpId != null) 'client_op_id': clientOpId,
+    }) as Map<String, dynamic>;
+  }
+
+  /// Collects arrears only, for a customer who has already paid this month's invoice or has no
+  /// invoice at all. The money goes straight against the debts, oldest first.
+  static Future<Map<String, dynamic>> settleSubscriberDebts(int subscriberId, double amount) async {
+    return await _post(ApiConfig.subscriberDebtsSettleUrl(subscriberId), body: {'amount': amount}) as Map<String, dynamic>;
+  }
+
+  /// Undo a debt payment collected by mistake: the customer owes it again and the collector who
+  /// closed [receiptId] is no longer credited with it.
+  static Future<Map<String, dynamic>> undoDebtPayment(int receiptId, {String reason = ''}) async {
+    return await _post(ApiConfig.debtPaymentUndoUrl(receiptId), body: {'reason': reason}) as Map<String, dynamic>;
   }
 
   static Future<void> createUser(Map<String, dynamic> data) async {
@@ -318,6 +398,15 @@ class ApiService {
   /// invoice: return it to unpaid first.
   static Future<Map<String, dynamic>> deleteInvoice(int invoiceId) async {
     return await _delete('${ApiConfig.invoicesUrl}/$invoiceId');
+  }
+
+  /// Wipes every invoice of one month in one zone, along with the debts those bills raised, so the
+  /// month no longer counts anywhere. Readings stay, so it can be billed again. With [dryRun] nothing
+  /// changes and the reply says what would go, including any invoice with money on it, which blocks
+  /// the wipe until it has been returned to unpaid.
+  static Future<Map<String, dynamic>> wipeInvoicesPeriod(String zone, int month, int year, {bool dryRun = false}) async {
+    return await _post('${ApiConfig.invoicesUrl}/wipe-period',
+        body: {'zone': zone, 'month': month, 'year': year, 'dry_run': dryRun});
   }
 
   static Future<List<dynamic>> getPricing(String zone) async =>
@@ -457,11 +546,25 @@ class ApiService {
     throw Exception(_extractError(res.body));
   }
 
-  static Future<Map<String, dynamic>> generateBatchInvoices(String zone, int month, int year) async {
+  /// Generates the period's bills for a zone. Passing [subscriberId] narrows it to a single client,
+  /// which is how a bill is raised for someone the batch missed.
+  static Future<Map<String, dynamic>> generateBatchInvoices(String zone, int month, int year, {int? subscriberId}) async {
     return await _post('${ApiConfig.invoicesUrl}/generate-batch', body: {
       'zone': zone,
       'month': month,
       'year': year,
+      if (subscriberId != null) 'subscriber_id': subscriberId,
+    });
+  }
+
+  /// Clients in a zone who have a reading but no invoice, so the admin can bill one. Leave
+  /// [month]/[year] out to get every period that is still waiting for a bill (each row carries its
+  /// own month and year), which is what lets the admin find a client read late in any month.
+  static Future<List<dynamic>> getMissingInvoices(String zone, [int? month, int? year]) async {
+    return await _get('${ApiConfig.invoicesUrl}/missing', params: {
+      'zone': zone,
+      if (month != null && year != null) 'month': month.toString(),
+      if (month != null && year != null) 'year': year.toString(),
     });
   }
 
