@@ -285,6 +285,8 @@ async function initDatabase() {
   backfillReceiptPayments();
   repairLegacyReceiptRows();
   hashStoredPasswords();
+  // Undo for debt payments: the receipt-to-settlement link, the audit table, and links for old rows.
+  { const undo = require('./lib/debt_undo'); undo.ensureSchema(dbModule); undo.linkOldDebtReceipts(dbModule); }
   // Generic idempotency ledger for offline outbox replays (payments, debt settlement, annual reads)
   try { dbModule.run(`
     CREATE TABLE IF NOT EXISTS client_operations (

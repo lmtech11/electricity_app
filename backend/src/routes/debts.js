@@ -3,6 +3,7 @@ const { getDb } = require('../database');
 const { auth, adminOnly } = require('../middleware/auth');
 const { replayOf, rememberOp } = require('../lib/idempotency');
 const { accountIdFor, recordCollection } = require('../lib/collections');
+const { undoDebtPayment, UndoError } = require('../lib/debt_undo');
 const { round2, sum2, asStored } = require('../utils/money');
 
 const router = express.Router();
@@ -20,12 +21,12 @@ const router = express.Router();
  */
 function settleOneDebt(db, { debt, subscriberId, pay, user, note }) {
   const collectorId = accountIdFor(db, user);
-  db.insert(
+  const settlementId = db.insert(
     `INSERT INTO debt_settlements (debt_id, subscriber_id, amount, settled_at, collector_id)
      VALUES (?, ?, ?, datetime('now', '+3 hours'), ?)`,
     [debt.id, subscriberId, pay, collectorId]
   );
-  recordCollection(db, {
+  const receiptId = recordCollection(db, {
     invoiceId: null,
     subscriberId,
     collectorId,
@@ -37,8 +38,31 @@ function settleOneDebt(db, { debt, subscriberId, pay, user, note }) {
     invoiceAmount: 0,
     debtAmount: pay,
   });
+  // Ties the receipt to its settlement so the payment can be undone exactly (lib/debt_undo.js).
+  if (receiptId && settlementId) {
+    try { db.run('UPDATE receipt_payments SET debt_settlement_id = ? WHERE id = ?', [settlementId, receiptId]); } catch (e) {}
+  }
   return collectorId;
 }
+
+/**
+ * Admin only: undo a debt payment collected by mistake. The customer owes the money again and the
+ * collector who took it is no longer credited with it. See lib/debt_undo.js for the rules.
+ */
+router.post('/payments/:receiptId/undo', auth, adminOnly, (req, res) => {
+  try {
+    const result = undoDebtPayment(getDb(), Number(req.params.receiptId), {
+      adminId: req.user.id,
+      reason: typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 500) : '',
+    });
+    console.log(`Debt payment undone by admin ${req.user.id}: receipt ${result.receipt_id}, $${result.amount}`);
+    res.json({ message: 'تم التراجع عن دفعة الدين', ...result });
+  } catch (err) {
+    if (err instanceof UndoError) return res.status(err.status).json({ error: err.message });
+    console.error(`Debt undo failed: ${err.message}`);
+    res.status(500).json({ error: 'خطأ داخلي' });
+  }
+});
 
 router.get('/', auth, (req, res) => {
   try {
