@@ -919,22 +919,29 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
+          // The name has a line of its own. It used to share one row with the printer mark, the draft
+          // badge, the discount chip and the status badge, which on a phone left the name a few pixels
+          // wide, so its letters wrapped one under another and piled up.
+          Text(
+            inv['subscriber_name'] ?? '',
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 6),
+          Wrap(spacing: 6, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
             Text((inv['printed'] as num?)?.toInt() == 1 ? '🖨️ ✅' : '🖨️ ❌', style: const TextStyle(fontSize: 13)),
-            const SizedBox(width: 6),
             if ((inv['issued'] as num?)?.toInt() != 1)
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                 decoration: BoxDecoration(color: Colors.orange.withOpacity(0.15), borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.orange)),
                 child: const Text('مسودة - غير مصدرة', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.orange)),
               ),
-            const SizedBox(width: 6),
-            Expanded(child: Text(inv['subscriber_name'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15))),
+            _statusBadge(status),
             if (!isPaid)
               InkWell(
                 onTap: () => _showDiscountDialog(inv),
                 child: Container(
-                  margin: const EdgeInsets.only(left: 6),
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                   decoration: BoxDecoration(
                     color: const Color(0xFF0D47A1).withOpacity(0.1),
@@ -948,7 +955,6 @@ class _ZoneInvoicesState extends State<ZoneInvoices> {
                   ]),
                 ),
               ),
-            _statusBadge(status),
           ]),
           const SizedBox(height: 6),
           // الجابي is whoever took the money; the meter reader is shown separately and only when
