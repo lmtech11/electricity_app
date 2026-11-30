@@ -4,7 +4,7 @@ class OfficeContacts {
   const OfficeContacts._();
 
   /// The heading customers receive invoices under, as the office asked for it.
-  static const invoiceHeading = 'فاتورة اشتراك المهرباء';
+  static const invoiceHeading = 'فاتورة اشتراك الكهرباء';
 
   /// The maintenance and collection numbers for [zone], in that order.
   static List<String> phonesFor(String zone) {

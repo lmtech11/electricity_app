@@ -197,7 +197,7 @@ class UnpaidReceipt {
 
   /// The message that goes with the file.
   ///
-  /// The customer asked for this to arrive under the name 'فاتورة اشتراك المهرباء', so that is the
+  /// The customer asked for this to arrive under the name 'فاتورة اشتراك الكهرباء', so that is the
   /// heading on the message. The rest tells them what is owed and in which month, because a message
   /// that only says 'your bill' gets answered with 'which bill?'.
   static String messageFor(UnpaidCustomer c, {double exchangeRate = 0}) {

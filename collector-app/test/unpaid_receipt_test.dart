@@ -4,7 +4,7 @@
 //   - the share sheet hands the file to whatever app the collector picks, and the message text is
 //     not part of it, so the customer gets a bare PDF with no indication what it is or what is owed;
 //   - the WhatsApp intent puts the file and the text in the same message, so the customer sees
-//     'فاتورة اشتراك المهرباء' with the statement attached.
+//     'فاتورة اشتراك الكهرباء' with the statement attached.
 //
 // These pin the text, and pin the phone number handling, which is where the two go wrong.
 import 'package:flutter_test/flutter_test.dart';
@@ -57,11 +57,11 @@ UnpaidCustomer customer({
 void main() {
   group('the message that goes with the file', () {
     test('it is headed with the name the office asked for', () {
-      // The customer asked for the statement to arrive under 'فاتورة اشتراك المهرباء'. Without this
+      // The customer asked for the statement to arrive under 'فاتورة اشتراك الكهرباء'. Without this
       // exact heading the message is an anonymous file drop.
       final msg = UnpaidReceipt.messageFor(customer());
-      expect(msg.startsWith('فاتورة اشتراك المهرباء'), isTrue,
-          reason: 'the message must open with فاتورة اشتراك المهرباء, got: ${msg.split("\n").first}');
+      expect(msg.startsWith('فاتورة اشتراك الكهرباء'), isTrue,
+          reason: 'the message must open with فاتورة اشتراك الكهرباء, got: ${msg.split("\n").first}');
     });
 
     test('it names the customer and their meter', () {
