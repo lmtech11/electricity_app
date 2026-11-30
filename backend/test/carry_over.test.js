@@ -73,11 +73,19 @@ async function main() {
   adminToken = jwt.sign({ id: 1, name: 'مدير', role: 'admin' }, JWT_SECRET);
   collectorToken = jwt.sign({ id: 2, name: 'جابي', role: 'collector', zone: ZONE }, JWT_SECRET);
 
-  await check('the 1st moves the month before last, in Lebanon time', async () => {
-    assert.deepStrictEqual(lastOverdueMonth(new Date('2026-10-31T20:59:00Z')), { month: 8, year: 2026 });
-    assert.deepStrictEqual(lastOverdueMonth(new Date('2026-10-31T21:00:00Z')), { month: 9, year: 2026 });
+  await check('the 28th moves the previous month, in Lebanon time', async () => {
+    // 27 November 23:59 in Lebanon: October is still being collected, September is the last to move.
+    assert.deepStrictEqual(lastOverdueMonth(new Date('2026-11-27T20:59:00Z')), { month: 9, year: 2026 });
+    // 28 November 00:00 in Lebanon: October's unpaid bills become debts.
+    assert.deepStrictEqual(lastOverdueMonth(new Date('2026-11-27T21:00:00Z')), { month: 10, year: 2026 });
+    assert.deepStrictEqual(lastOverdueMonth(new Date('2026-11-30T12:00:00Z')), { month: 10, year: 2026 });
+    // Early in the month nothing new moves: still the month before last.
+    assert.deepStrictEqual(lastOverdueMonth(new Date('2026-12-01T00:00:00Z')), { month: 10, year: 2026 });
     assert.deepStrictEqual(lastOverdueMonth(new Date('2027-01-01T00:00:00Z')), { month: 11, year: 2026 });
-    assert.deepStrictEqual(lastOverdueMonth(new Date('2027-02-15T00:00:00Z')), { month: 12, year: 2026 });
+    assert.deepStrictEqual(lastOverdueMonth(new Date('2027-01-15T00:00:00Z')), { month: 11, year: 2026 });
+    // Across the year end, and February's 28th.
+    assert.deepStrictEqual(lastOverdueMonth(new Date('2027-01-28T00:00:00Z')), { month: 12, year: 2026 });
+    assert.deepStrictEqual(lastOverdueMonth(new Date('2027-02-28T00:00:00Z')), { month: 1, year: 2027 });
   });
 
   await check('an unpaid bill becomes a debt and stops being owed on the bill', async () => {

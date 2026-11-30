@@ -2,16 +2,21 @@ const { round2, asStored } = require('../utils/money');
 
 const CHECK_EVERY_MS = 60 * 60 * 1000;
 
+/** The day of the month on which the previous month's unpaid bills become debts. */
+const CARRY_DAY = 28;
+
 /**
  * The newest billing month that has run past its collection time on the given date.
  *
- * A bill is collected through the month after its own, so it becomes a debt on the 1st of the month
- * after that: September's remainders move on 1 November and October's on 1 December. Taken in
- * Lebanon time, like the rest of the office's dates, whatever clock the server is on.
+ * A bill is collected during the month after its own and becomes a debt on the 28th of that month,
+ * as the new month's bills arrive: October's unpaid remainders move on 28 November, November's on
+ * 28 December. Before the 28th the month before last is the newest to have moved. Taken in Lebanon
+ * time, like the rest of the office's dates, whatever clock the server is on.
  */
 function lastOverdueMonth(now = new Date()) {
   const ln = new Date(now.getTime() + 3 * 3600000);
-  const d = new Date(Date.UTC(ln.getUTCFullYear(), ln.getUTCMonth() - 2, 1));
+  const back = ln.getUTCDate() >= CARRY_DAY ? 1 : 2;
+  const d = new Date(Date.UTC(ln.getUTCFullYear(), ln.getUTCMonth() - back, 1));
   return { month: d.getUTCMonth() + 1, year: d.getUTCFullYear() };
 }
 
@@ -74,7 +79,7 @@ function carryInvoicesToDebts(db, through = lastOverdueMonth()) {
   return { invoices: bills.length, amount, through };
 }
 
-/** Runs at start-up and then hourly, so the move lands within the hour after midnight on the 1st. */
+/** Runs at start-up and then hourly, so the move lands within the hour after midnight on the 28th. */
 function scheduleCarryOver(db) {
   const run = () => {
     try {
@@ -88,4 +93,4 @@ function scheduleCarryOver(db) {
   return setInterval(run, CHECK_EVERY_MS);
 }
 
-module.exports = { lastOverdueMonth, carryInvoicesToDebts, scheduleCarryOver };
+module.exports = { CARRY_DAY, lastOverdueMonth, carryInvoicesToDebts, scheduleCarryOver };
