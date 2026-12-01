@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/auth_service.dart';
 import '../services/api_service.dart';
 import '../services/sync_service.dart';
+import '../services/update_check.dart';
 import '../models/subscriber.dart';
 import '../utils/billing_period.dart';
 import '../utils/bidi.dart';
@@ -115,6 +116,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.initState();
     SyncService.instance.addListener(_onSyncChanged);
     _loadData();
+    // Tell the collector when a newer app is published, so no phone keeps running an old copy.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) UpdateCheck.promptIfOutdated(context);
+    });
   }
 
   @override

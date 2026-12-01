@@ -10,6 +10,7 @@ import '../services/api_service.dart';
 import '../services/printer_service.dart';
 import '../services/sync_service.dart';
 import '../utils/money.dart';
+import '../utils/payment_split.dart';
 import 'settings_screen.dart';
 
 String _formatLBP(double usdAmount, double exchangeRate) {
@@ -43,6 +44,8 @@ class CollectScreen extends StatefulWidget {
 class _CollectScreenState extends State<CollectScreen> {
   final _paidController = TextEditingController();
   double _remaining = 0;
+  /// How the last payment was shared out (see PaymentSplit). Null until a payment is made.
+  PaymentSplit? _splitAtPayment;
   double _total = 0;
   bool _saving = false;
   bool _paid = false;
@@ -336,6 +339,11 @@ class _CollectScreenState extends State<CollectScreen> {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المبلغ المدفوع لا يمكن أن يكون أكبر من المبلغ المستحق'), backgroundColor: Colors.red));
       return;
     }
+    // How this payment is shared out, taken before it changes any figure on the screen. Same order
+    // as the server: old debts, then this month's bill, then the installation.
+    final split = _hasExtraDue
+        ? PaymentSplit.of(paid: amount, debtDue: _totalDebt, invoiceDue: _invoiceRemaining, installDue: _installDue)
+        : PaymentSplit.of(paid: amount, invoiceDue: dueNow);
     setState(() {
       _saving = true;
       _paymentError = null;
@@ -382,6 +390,7 @@ class _CollectScreenState extends State<CollectScreen> {
             _totalDebt = max(0, _totalDebt - toDebt);
             _installPaid = _installDue <= 0.005 || afterInvoice >= _installDue;
             _remaining = _remainingAtPayment;
+            _splitAtPayment = split;
             _paid = true;
             _queued = true;
             _paymentError = null;
@@ -421,11 +430,21 @@ class _CollectScreenState extends State<CollectScreen> {
           _totalDebt = debtRemaining;
           _installPaid = (result['install_paid'] as num?)?.toInt() == 1;
           _remaining = _remainingAtPayment;
+          // The server's own split, so the card shows exactly what it booked.
+          final b = result['breakdown'] as Map<String, dynamic>?;
+          _splitAtPayment = b == null
+              ? split
+              : PaymentSplit.of(
+                  paid: (b['total_paid'] as num?)?.toDouble() ?? amount,
+                  debtDue: (b['debt_due_before'] as num?)?.toDouble() ?? debtDue,
+                  invoiceDue: (b['invoice_due'] as num?)?.toDouble() ?? split.invoicePaid + split.invoiceLeft,
+                  installDue: (b['install_due'] as num?)?.toDouble() ?? installDueLoc,
+                );
           _paid = true;
           _paymentError = null;
         });
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('تم تسجيل الدفع: فاتورة + ديون ${_remainingAtPayment > 0.005 ? '- المتبقي سيُسجَّل كدين' : ''}'), backgroundColor: Colors.green),
+          SnackBar(content: Text('تم تسجيل الدفع${_leftSummary(_splitAtPayment!)}'), backgroundColor: Colors.green),
         );
       } else {
         final result = await SyncService.instance.submitPayment(_invoice!['id'], widget.subscriber.id, amount);
@@ -454,6 +473,7 @@ class _CollectScreenState extends State<CollectScreen> {
               _invoice!['paid'] = round2(((_invoice!['paid'] as num?)?.toDouble() ?? 0) + amount);
             }
             _remaining = round2(max(0, _total - _paidAmount()));
+            _splitAtPayment = split;
             _queued = true;
           });
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -469,8 +489,9 @@ class _CollectScreenState extends State<CollectScreen> {
           _total = (_invoice!['total'] as num).toDouble();
           _paid = true;
           _remaining = round2(max(0, _total - _paidAmount()));
+          _splitAtPayment = PaymentSplit.of(paid: 0, invoiceDue: _remaining);
         });
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تسجيل الدفع بنجاح'), backgroundColor: Colors.green));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تم تسجيل الدفع بنجاح${_leftSummary(_splitAtPayment!)}'), backgroundColor: Colors.green));
       }
     } catch (e) {
       if (!mounted) return;
@@ -478,6 +499,78 @@ class _CollectScreenState extends State<CollectScreen> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  /// How the payment is shared out. Before paying it previews the amount typed in; after paying it
+  /// is the split recorded at that moment, so the card never re-reads a figure the payment changed.
+  PaymentSplit get _currentSplit {
+    if (_paid && _splitAtPayment != null) return _splitAtPayment!;
+    final typed = double.tryParse(_paidController.text.trim().replaceAll(',', '')) ?? 0;
+    if (_hasExtraDue) {
+      return PaymentSplit.of(paid: typed, debtDue: _totalDebt, invoiceDue: _invoiceRemaining, installDue: _installDue);
+    }
+    final existingPaid = (_invoice?['paid'] as num?)?.toDouble() ?? 0;
+    return PaymentSplit.of(paid: typed, invoiceDue: round2(_total - existingPaid));
+  }
+
+  /// What is left after this payment, each part under its real name. This month's bill is not a
+  /// debt: it stays on the bill and is collected later this month. Only old debts are debts.
+  Widget _buildAfterPaymentCard() {
+    final s = _currentSplit;
+    if (s.settled) {
+      return Card(
+        color: Colors.green[50],
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(children: [
+            const Icon(Icons.check_circle, color: Colors.green),
+            const SizedBox(width: 8),
+            Expanded(child: Text(
+              _hasExtraDue || _usedCombined ? 'تم تسديد الفاتورة والمستحقات بالكامل ✅' : 'الفاتورة مدفوعة بالكامل ✅',
+              style: const TextStyle(color: Colors.green),
+            )),
+          ]),
+        ),
+      );
+    }
+    final lines = <Widget>[];
+    if (s.invoiceLeft > 0) {
+      lines.add(Text('يبقى \$${s.invoiceLeft.toStringAsFixed(2)} على فاتورة الشهر (تُحصَّل لاحقاً، وليست ديناً)',
+          style: const TextStyle(color: Color(0xFFE65100), fontWeight: FontWeight.bold)));
+    }
+    if (s.debtLeft > 0) {
+      lines.add(Text('يبقى \$${s.debtLeft.toStringAsFixed(2)} من الديون السابقة', style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold)));
+    }
+    if (s.installLeft > 0) {
+      lines.add(Text('يبقى \$${s.installLeft.toStringAsFixed(2)} من قيمة التركيب', style: const TextStyle(color: Colors.red)));
+    }
+    if ((_hasExtraDue || _usedCombined) && s.debtPaid > 0) {
+      lines.add(Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: Text('يُخصم المبلغ أولاً من الديون السابقة (\$${s.debtPaid.toStringAsFixed(2)})، ثم من فاتورة الشهر، ثم من التركيب.',
+            style: TextStyle(fontSize: 11, color: Colors.grey[700])),
+      ));
+    }
+    return Card(
+      color: s.debtLeft > 0 ? Colors.red[50] : const Color(0xFFFFF3E0),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(Icons.info, color: s.debtLeft > 0 ? Colors.red : const Color(0xFFE65100)),
+          const SizedBox(width: 8),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: lines)),
+        ]),
+      ),
+    );
+  }
+
+  /// The same split as one short sentence, for the message shown after a payment.
+  String _leftSummary(PaymentSplit s) {
+    final parts = <String>[];
+    if (s.invoiceLeft > 0) parts.add('يبقى \$${s.invoiceLeft.toStringAsFixed(2)} على فاتورة الشهر');
+    if (s.debtLeft > 0) parts.add('يبقى \$${s.debtLeft.toStringAsFixed(2)} من الديون السابقة');
+    if (s.installLeft > 0) parts.add('يبقى \$${s.installLeft.toStringAsFixed(2)} من التركيب');
+    return parts.isEmpty ? '' : ' - ${parts.join('، ')}';
   }
 
   String _monthNameAr(int? m) {
@@ -1123,23 +1216,7 @@ _labelValue('هاتف الصيانة', _receiptPhones().$1, font: font, boldFont
                         child: Text(_paymentError!, style: const TextStyle(color: Colors.red, fontSize: 13)),
                       ),
                       const SizedBox(height: 12),
-                      Card(
-                        color: _remaining > 0.005 ? Colors.red[50] : Colors.green[50],
-                        child: Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Row(
-                            children: [
-                              Icon(_remaining > 0.005 ? Icons.warning : Icons.check_circle, color: _remaining > 0.005 ? Colors.red : Colors.green),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: _remaining > 0.005
-                                    ? Text('سيُسجَّل مبلغ \$${_remaining.toStringAsFixed(2)} كدين على المشترك', style: const TextStyle(color: Colors.red))
-                                    : const Text('الفاتورة مدفوعة بالكامل ✅', style: TextStyle(color: Colors.green)),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
+                      _buildAfterPaymentCard(),
                       const SizedBox(height: 24),
                       if (!_paid) ...[
                         SizedBox(

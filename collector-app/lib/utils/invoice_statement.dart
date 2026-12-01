@@ -35,7 +35,16 @@ class InvoiceStatement {
   /// Unsettled debts from before this bill, the "دين سابق" the receipt prints.
   final double oldDebt;
 
+  /// Price per kWh the bill was priced at (سعر الكيلو).
+  final double kwhRate;
+
+  /// The bill before any discount, as raised. Kept by the server even after the unpaid part moves to
+  /// the debts on the 28th, when [total] is cut down to what was paid.
+  final double originalAmount;
+
   const InvoiceStatement({
+    this.kwhRate = 0,
+    this.originalAmount = 0,
     required this.subscriberId,
     required this.name,
     required this.phone,
@@ -79,10 +88,24 @@ class InvoiceStatement {
       discount: _d(inv['discount_amount']),
       paid: _d(inv['paid']),
       oldDebt: _d(inv['old_debt_total']),
+      kwhRate: _d(inv['kwh_rate']),
+      originalAmount: _d(inv['original_amount']),
     );
   }
 
   bool get hasPhone => phone.isNotEmpty;
+
+  /// The electricity used, priced (قيمة الاستهلاك).
+  double get energyCharge => round2(consumption * kwhRate);
+
+  /// The monthly subscription actually on this bill (الاشتراك الشهري): the bill as raised, less the
+  /// electricity. Worked out from the bill itself rather than the price list, so a frozen
+  /// subscriber, who is not charged one, never sees one printed.
+  double get subscriptionCharge {
+    final raised = originalAmount > 0.005 ? originalAmount : round2(total + discount);
+    final s = round2(raised - energyCharge);
+    return s > 0.005 ? s : 0;
+  }
 
   /// What is still owed on this month's bill.
   double get invoiceRemaining {
@@ -106,6 +129,15 @@ class InvoiceStatement {
 
   static String _num(double v) => v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
 
+  /// A price per kWh, which can carry more than two decimals (0.375), trimmed of trailing zeros.
+  static String _rate(double v) {
+    var s = v.toStringAsFixed(4);
+    while (s.endsWith('0') && s.split('.').last.length > 2) {
+      s = s.substring(0, s.length - 1);
+    }
+    return s;
+  }
+
   static String _lbp(double usd, double rate) => rate <= 0 ? '' : '${(usd * rate).round()} ل.ل';
 
   /// The file name in the chat. The subscriber id and period keep two customers, or two months of
@@ -126,6 +158,11 @@ class InvoiceStatement {
       b.write('\nالعداد: ${_num(oldReading)} ← ${_num(newReading)} (الاستهلاك ${_num(consumption)} كيلوواط)');
     }
     b.write('\n');
+    if (subscriptionCharge > 0) b.write('\nالاشتراك الشهري: \$${subscriptionCharge.toStringAsFixed(2)}');
+    if (kwhRate > 0) {
+      b.write('\nسعر الكيلو: \$${_rate(kwhRate)}');
+      if (consumption > 0) b.write('\nقيمة الاستهلاك: ${_num(consumption)} × \$${_rate(kwhRate)} = \$${energyCharge.toStringAsFixed(2)}');
+    }
     if (discount > 0.005) {
       b.write('\nقيمة الفاتورة: \$${(total + discount).toStringAsFixed(2)}');
       b.write('\nالخصم: \$${discount.toStringAsFixed(2)}');
@@ -213,6 +250,10 @@ class InvoiceStatement {
             _row('الاستهلاك', '${_num(consumption)} كيلوواط', font: font, bold: bold),
             pw.Divider(),
           ],
+          if (subscriptionCharge > 0) _money('الاشتراك الشهري', subscriptionCharge, exchangeRate, font: font, bold: bold),
+          if (kwhRate > 0) _row('سعر الكيلو', '\$${_rate(kwhRate)}', font: font, size: 10),
+          if (kwhRate > 0 && consumption > 0) _money('قيمة الاستهلاك', energyCharge, exchangeRate, font: font, bold: bold),
+          if (subscriptionCharge > 0 || kwhRate > 0) pw.Divider(),
           if (discount > 0.005) ...[
             _money('قيمة الفاتورة', total + discount, exchangeRate, font: font, bold: bold),
             _row('الخصم', '-\$${discount.toStringAsFixed(2)}', font: font, size: 10),
