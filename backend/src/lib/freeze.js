@@ -24,6 +24,19 @@ function notFrozenSql(alias, period, current) {
   return `${alias}.is_active = 1 AND ${row}`;
 }
 
+// The freeze test against a reading's own month rather than one chosen period, for queries that
+// span readings (billing). A subscriber frozen (مجمد) for that month is not billed at all, not even
+// the monthly subscription. The cached is_active column only speaks for the current period.
+// Returns the SQL and the parameters for its placeholders, in order.
+function notFrozenForReadingSql(sAlias, rAlias, current = billingPeriod()) {
+  return {
+    sql: `NOT EXISTS (SELECT 1 FROM subscriber_freezes f
+            WHERE f.subscriber_id = ${sAlias}.id AND f.month = ${rAlias}.month AND f.year = ${rAlias}.year)
+          AND NOT (${rAlias}.month = ? AND ${rAlias}.year = ? AND ${sAlias}.is_active = 0)`,
+    params: [current.month, current.year],
+  };
+}
+
 function frozenSet(db, period) {
   const set = new Set();
   for (const r of db.all('SELECT subscriber_id FROM subscriber_freezes WHERE month = ? AND year = ?', [period.month, period.year])) {
@@ -70,4 +83,4 @@ function cacheFrozenNow(db, subscriberId, frozen) {
   db.run('UPDATE subscribers SET is_active = ? WHERE id = ?', [frozen ? 0 : 1, subscriberId]);
 }
 
-module.exports = { resolvePeriod, notFrozenSql, frozenSet, isFrozenFor, applyFreeze, cacheFrozenNow };
+module.exports = { resolvePeriod, notFrozenSql, notFrozenForReadingSql, frozenSet, isFrozenFor, applyFreeze, cacheFrozenNow };

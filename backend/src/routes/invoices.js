@@ -5,7 +5,7 @@ const { getOfficeId, recordCollection, toNum } = require('../lib/collections');
 const { normalizeReadingDate } = require('../utils/date');
 const { billingPeriod } = require('../utils/period');
 const { findPricing } = require('../lib/pricing');
-const { resolvePeriod, notFrozenSql } = require('../lib/freeze');
+const { resolvePeriod, notFrozenSql, notFrozenForReadingSql } = require('../lib/freeze');
 const { round2, asStored } = require('../utils/money');
 
 const router = express.Router();
@@ -301,6 +301,9 @@ router.get('/missing', auth, (req, res) => {
       periodFilter = ' AND r.month = ? AND r.year = ?';
       params.push(month, year);
     }
+    // A subscriber frozen for the reading's month pays no subscription, so a frozen meter that did
+    // not move has nothing to bill and is not offered. One that did move is still billed its kWh.
+    const notFrozen = notFrozenForReadingSql('s', 'r');
     const rows = db.all(
       `SELECT r.id as reading_id, s.id as subscriber_id, s.name as subscriber_name,
               s.meter_number, s.ampere, s.neighborhood, r.month, r.year
@@ -308,8 +311,9 @@ router.get('/missing', auth, (req, res) => {
        JOIN subscribers s ON r.subscriber_id = s.id
        WHERE s.zone = ?${periodFilter}
          AND r.id NOT IN (SELECT reading_id FROM invoices WHERE reading_id IS NOT NULL)
+         AND ((${notFrozen.sql}) OR COALESCE(r.consumption, 0) > 0)
        ORDER BY r.year DESC, r.month DESC, s.name`,
-      params
+      [...params, ...notFrozen.params]
     );
     res.json(rows);
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
@@ -406,6 +410,25 @@ router.post('/', auth, (req, res) => {
   } catch (err) { res.status(500).json({ error: 'خطأ داخلي' }); }
 });
 
+/**
+ * What a reading is billed: the electricity used (consumption × kWh rate) plus the monthly
+ * subscription. A subscriber frozen (مجمد) for the month pays no subscription, only electricity
+ * actually used, so a frozen meter that did not move costs nothing. With no price tier on file the
+ * reading's own figure is used, and for a frozen meter that did not move that is nothing too.
+ */
+function priceReading(pricing, consumption, fallbackAmount, frozen) {
+  const used = toNum(consumption);
+  let amount;
+  if (pricing) {
+    const kwhRate = toNum(pricing.kwh_rate);
+    const energy = kwhRate > 0 ? used * kwhRate : 0;
+    amount = energy + (frozen ? 0 : toNum(pricing.monthly_rate));
+  } else {
+    amount = frozen && used <= 0 ? 0 : toNum(fallbackAmount);
+  }
+  return Math.round(amount * 100) / 100;
+}
+
 router.post('/generate-batch', auth, (req, res) => {
   try {
     const db = getDb();
@@ -417,34 +440,31 @@ router.post('/generate-batch', auth, (req, res) => {
     const subFilter = subscriber_id ? ' AND r.subscriber_id = ?' : '';
     const subParams = subscriber_id ? [subscriber_id] : [];
 
+    // A subscriber frozen (مجمد) for the month pays no monthly subscription. Electricity actually
+    // used is still charged; with nothing used, no bill is raised at all (see priceReading).
+    const notFrozen = notFrozenForReadingSql('s', 'r');
     const readings = db.all(`
-      SELECT r.*, s.ampere, s.zone as sub_zone
+      SELECT r.*, s.ampere, s.zone as sub_zone, NOT (${notFrozen.sql}) AS is_frozen
       FROM readings r
       JOIN subscribers s ON r.subscriber_id = s.id
       WHERE s.zone = ? AND r.month = ? AND r.year = ?${subFilter}
         AND r.id NOT IN (SELECT reading_id FROM invoices WHERE reading_id IS NOT NULL)
-    `, [zone, month, year, ...subParams]);
+    `, [...notFrozen.params, zone, month, year, ...subParams]);
 
     let createdCount = 0;
     let totalAmount = 0;
+    let skippedFrozen = 0;
 
     for (const reading of readings) {
       // The same normalisation the receipt uses, so a bill raised here and a bill printed there
       // are priced off one and the same tier.
       const rating = ampereLabel(reading.ampere);
       const pricing = findPricing(db, pricingZoneName(reading.sub_zone), rating);
+      const frozen = Number(reading.is_frozen) === 1;
 
-      let amountDue = 0;
-      if (pricing) {
-        if (pricing.kwh_rate > 0 && pricing.monthly_rate > 0)
-          amountDue = pricing.monthly_rate + (reading.consumption * pricing.kwh_rate);
-        else if (pricing.kwh_rate > 0)
-          amountDue = reading.consumption * pricing.kwh_rate;
-        else
-          amountDue = pricing.monthly_rate;
-      } else {
-        amountDue = reading.amount_due || 0;
-      }
+      const amountDue = priceReading(pricing, reading.consumption, reading.amount_due, frozen);
+      // Frozen and nothing used: there is nothing to bill.
+      if (frozen && amountDue <= 0) { skippedFrozen++; continue; }
 
       const pendingDiscount = db.get(`
         SELECT COALESCE(SUM(amount), 0) as total FROM discounts
@@ -477,7 +497,7 @@ router.post('/generate-batch', auth, (req, res) => {
       totalAmount += finalAmount;
     }
 
-    res.json({ success: true, created: createdCount, total_amount: totalAmount });
+    res.json({ success: true, created: createdCount, total_amount: totalAmount, skipped_frozen: skippedFrozen });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -585,19 +605,12 @@ router.post('/:id/regenerate', auth, adminOnly, (req, res) => {
     const rating = ampereLabel(invoice.sub_ampere);
     const pricing = findPricing(db, pricingZoneName(invoice.sub_zone), rating);
 
-    let amountDue = 0;
-    const consumption = toNum(reading?.consumption);
-    if (pricing) {
-      if (pricing.kwh_rate > 0 && pricing.monthly_rate > 0)
-        amountDue = pricing.monthly_rate + (consumption * pricing.kwh_rate);
-      else if (pricing.kwh_rate > 0)
-        amountDue = consumption * pricing.kwh_rate;
-      else
-        amountDue = pricing.monthly_rate;
-    } else {
-      amountDue = toNum(reading?.amount_due);
-    }
-    amountDue = Math.round(amountDue * 100) / 100;
+    // A subscriber frozen for the bill's month pays no monthly subscription here either.
+    const notFrozen = notFrozenForReadingSql('s', 'r');
+    const frozenRow = db.get(
+      `SELECT NOT (${notFrozen.sql}) AS is_frozen FROM readings r JOIN subscribers s ON s.id = r.subscriber_id WHERE r.id = ?`,
+      [...notFrozen.params, invoice.reading_id]);
+    const amountDue = priceReading(pricing, reading?.consumption, reading?.amount_due, Number(frozenRow?.is_frozen) === 1);
 
     // Discounts the office granted for this period, whether they were already attached to the old
     // invoice or were still waiting to be applied.
